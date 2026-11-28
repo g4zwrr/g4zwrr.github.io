@@ -1,4 +1,4 @@
-local function dbg(msg) pcall(function() print("[UGC Anim Studio] " .. tostring(msg)) end) end
+function dbg(msg) pcall(function() print("[UGC Anim Studio] " .. tostring(msg)) end) end
 
 local plrs = game:GetService("Players")
 local as = game:GetService("AssetService")
@@ -8,13 +8,16 @@ local hs = game:GetService("HttpService")
 local cp = game:GetService("ContentProvider")
 local uis = game:GetService("UserInputService")
 local mps = game:GetService("MarketplaceService")
+local guis = game:GetService("GuiService")
+local sndSvc = game:GetService("SoundService")
+local debris = game:GetService("Debris")
 local lp = plrs.LocalPlayer
 
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
 if type(env.UgcAnimStudioCleanup) == "function" then pcall(env.UgcAnimStudioCleanup) end
 
 local connections = {}
-local function track(c) connections[#connections + 1] = c; return c end
+function track(c) connections[#connections + 1] = c; return c end
 
 local toast
 local onMetaChanged
@@ -26,7 +29,7 @@ local W0, H0 = 700, 450
 local baseScale = math.clamp(math.min(vpSize.X / 1920, vpSize.Y / 1080), 0.55, 3) * 1.35
 local scale = math.min(baseScale, (vpSize.X * 0.97) / W0, (vpSize.Y * 0.95) / H0)
 if scale <= 0 or scale ~= scale then scale = 1 end
-local function s(n) return math.round(n * scale) end
+function s(n) return math.round(n * scale) end
 
 local C = {
 	bg = Color3.fromRGB(38, 38, 40),
@@ -52,14 +55,13 @@ local C = {
 }
 local WHITE = Color3.new(1, 1, 1)
 
-local function new(class, props, parent)
+function new(class, props, parent)
 	local o = Instance.new(class)
 	for k, v in pairs(props or {}) do o[k] = v end
 	if parent then o.Parent = parent end
 	return o
 end
 
--- Custom tween engine (single RenderStepped loop, no TweenService)
 local EASE = {
 	Linear = function(x) return x end,
 	Quad = function(x) return 1 - (1 - x) * (1 - x) end,
@@ -69,8 +71,16 @@ local EASE = {
 		local y = x - 1
 		return 1 + (c1 + 1) * y * y * y + c1 * y * y
 	end,
+	Cubic = function(x) local y = 1 - x; return 1 - y * y * y end,
+	Sine = function(x) return math.sin(x * math.pi / 2) end,
+	Exponential = function(x) return x >= 1 and 1 or 1 - 2 ^ (-10 * x) end,
+
+	Elastic = function(x)
+		if x <= 0 then return 0 elseif x >= 1 then return 1 end
+		return 2 ^ (-9 * x) * math.sin((x * 10 - 0.75) * (2 * math.pi / 3)) + 1
+	end,
 }
-local function lerpValue(a, b, e)
+function lerpValue(a, b, e)
 	local ty = typeof(a)
 	if ty == "number" then return a + (b - a) * e end
 	return a:Lerp(b, e)
@@ -83,7 +93,7 @@ TweenObj.__index = TweenObj
 function TweenObj:Cancel() self.cancelled = true end
 TweenObj.Destroy = TweenObj.Cancel
 
-local function releaseTween(rec)
+function releaseTween(rec)
 	local slots = tweenSlots[rec.obj]
 	if slots then
 		for prop in pairs(rec.p) do
@@ -92,8 +102,14 @@ local function releaseTween(rec)
 	end
 end
 
-local function tweenStep()
+local lowFx, dtAvg, lastStep = false, 1 / 60, os.clock()
+function tweenStep()
 	local now = os.clock()
+	local fdt = now - lastStep
+	lastStep = now
+	if fdt < 0.1 then dtAvg += (fdt - dtAvg) * 0.08 end
+	if lowFx then if dtAvg < 0.024 then lowFx = false end
+	elseif dtAvg > 0.034 then lowFx = true end
 	local n = #activeTweens
 	local i = 1
 	while i <= n do
@@ -113,7 +129,8 @@ local function tweenStep()
 				if done and not rec.loop then
 					o[prop] = pr[2]
 				else
-					o[prop] = lerpValue(pr[1], pr[2], e)
+					if pr[3] then o[prop] = pr[1] + (pr[2] - pr[1]) * e
+					else o[prop] = pr[1]:Lerp(pr[2], e) end
 				end
 			end
 		end
@@ -132,7 +149,11 @@ local function tweenStep()
 	end
 end
 
-local function tw(o, time, props, style, dir, loop)
+local function getProp(o, prop) return o[prop] end
+function tw(o, time, props, style, dir, loop)
+	if lowFx and not loop and style == Enum.EasingStyle.Elastic then
+		style, time = Enum.EasingStyle.Back, time * 0.55
+	end
 	local slots = tweenSlots[o]
 	if not slots then slots = {}; tweenSlots[o] = slots end
 	local rec = setmetatable({
@@ -146,9 +167,9 @@ local function tw(o, time, props, style, dir, loop)
 	for prop, goal in pairs(props) do
 		local old = slots[prop]
 		if old then old.p[prop] = nil end
-		local ok, from = pcall(function() return o[prop] end)
+		local ok, from = pcall(getProp, o, prop)
 		if ok and from ~= nil then
-			rec.p[prop] = {from, goal}
+			rec.p[prop] = {from, goal, type(from) == "number"}
 			slots[prop] = rec
 		end
 	end
@@ -157,12 +178,12 @@ local function tw(o, time, props, style, dir, loop)
 	if not tweenConn then tweenConn = rs.RenderStepped:Connect(tweenStep) end
 	return rec
 end
-local function tweenShutdown()
+function tweenShutdown()
 	if tweenConn then tweenConn:Disconnect(); tweenConn = nil end
 	table.clear(activeTweens)
 end
 
-local function collectFade(root)
+function collectFade(root)
 	local list = {}
 	local function collect(obj)
 		local isText = obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")
@@ -175,17 +196,119 @@ local function collectFade(root)
 	return list
 end
 
-local function corner(p, r) return new("UICorner", {CornerRadius = UDim.new(0, r or s(8))}, p) end
-local function round(p) return new("UICorner", {CornerRadius = UDim.new(1, 0)}, p) end
-local function stroke(p, color, th, tr)
+function corner(p, r) return new("UICorner", {CornerRadius = UDim.new(0, r or s(8))}, p) end
+function round(p) return new("UICorner", {CornerRadius = UDim.new(1, 0)}, p) end
+function stroke(p, color, th, tr)
 	return new("UIStroke", {Color = color or C.stroke, Thickness = th or 1, Transparency = tr or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, p)
 end
-local function pad(p, l, r, t, b)
+function pad(p, l, r, t, b)
 	return new("UIPadding", {PaddingLeft = UDim.new(0, l or 0), PaddingRight = UDim.new(0, r or 0), PaddingTop = UDim.new(0, t or 0), PaddingBottom = UDim.new(0, b or 0)}, p)
 end
 
+SFX_ENABLED = true
+local SFX = {
+	click  = {"rbxasset://sounds/switch.wav", 0.45, 1.0},
+	hover  = {"rbxasset://sounds/clickfast.wav", 0.10, 1.6},
+	type   = {"rbxasset://sounds/clickfast.wav", 0.22, 1.25},
+	delete = {"rbxasset://sounds/snap.mp3", 0.22, 1.7},
+	pop    = {"rbxasset://sounds/impact_water.mp3", 0.16, 1.8},
+	page   = {"rbxasset://sounds/impact_water.mp3", 0.28, 1.25},
+	ok     = {"rbxasset://sounds/electronicpingshort.wav", 0.4, 1.0},
+	bad    = {"rbxasset://sounds/bass.mp3", 0.35, 1.0},
+}
+local sfxLast = {}
+function playSfx(name, volMul, jitter)
+	if not SFX_ENABLED then return end
+	local d = SFX[name]
+	if not d then return end
+	local now = os.clock()
+	if now - (sfxLast[name] or 0) < (name == "type" and 0.03 or 0.06) then return end
+	sfxLast[name] = now
+	pcall(function()
+		local snd = Instance.new("Sound")
+		snd.SoundId = d[1]
+		snd.Volume = d[2] * (volMul or 1)
+		snd.PlaybackSpeed = d[3] * (1 + (math.random() - 0.5) * (jitter or 0.18))
+		snd.Parent = sndSvc
+		snd:Play()
+		debris:AddItem(snd, 3)
+	end)
+end
+
+local lastTouch
+local function noteTouch(i)
+	if i.UserInputType == Enum.UserInputType.Touch then
+		lastTouch = Vector2.new(i.Position.X, i.Position.Y) + guis:GetGuiInset()
+	end
+end
+track(uis.InputBegan:Connect(noteTouch))
+track(uis.InputChanged:Connect(noteTouch))
+function pointerNow(x, y)
+	local ok, last = pcall(function() return uis:GetLastInputType() end)
+	if ok and last == Enum.UserInputType.Touch then
+		if lastTouch then return lastTouch end
+	else
+		return uis:GetMouseLocation()
+	end
+	if x and y then return Vector2.new(x, y) + guis:GetGuiInset() end
+	return nil
+end
+
+local insetMode
+local function inside(obj, v)
+	local ap, sz = obj.AbsolutePosition, obj.AbsoluteSize
+	local m = 4
+	return v.X >= ap.X - m and v.X <= ap.X + sz.X + m and v.Y >= ap.Y - m and v.Y <= ap.Y + sz.Y + m
+end
+function pressPoint(input, obj)
+	if input.UserInputType == Enum.UserInputType.Touch then
+		local raw = Vector2.new(input.Position.X, input.Position.Y)
+		local inset = guis:GetGuiInset()
+		if inset.X == 0 and inset.Y == 0 then return raw end
+		local withInset = raw + inset
+		if obj then
+			local ina, inb = inside(obj, raw), inside(obj, withInset)
+			if ina ~= inb then insetMode = inb and 1 or 0 end
+		end
+		if insetMode == 0 then return raw end
+		return withInset
+	end
+	return uis:GetMouseLocation()
+end
+function onPress(obj, fn)
+	obj.InputBegan:Connect(function(input)
+		local ty = input.UserInputType
+		if ty == Enum.UserInputType.MouseButton1 or ty == Enum.UserInputType.Touch then
+			fn(pressPoint(input, obj))
+		end
+	end)
+end
+
+local liveRipples = 0
+function ripple(obj, x, y, color, startT, zi)
+	if not obj.Parent or liveRipples >= 5 then return end
+	local ap, sz = obj.AbsolutePosition, obj.AbsoluteSize
+	if sz.X <= 0 or sz.Y <= 0 then return end
+	local xs, ys = 0.5, 0.5
+	if x and y then
+		xs = math.clamp((x - ap.X) / sz.X, 0, 1)
+		ys = math.clamp((y - ap.Y) / sz.Y, 0, 1)
+	end
+	local ratio = sz.X / sz.Y
+	local r = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(xs, ys), Size = UDim2.fromScale(0.02, 0.02 * ratio),
+		BackgroundColor3 = color or WHITE, BackgroundTransparency = startT or 0.78, BorderSizePixel = 0, ZIndex = zi or ((obj.ZIndex or 1) + 1), Active = false,
+	}, obj)
+	round(r)
+	liveRipples += 1
+	local dur = lowFx and 0.4 or 0.6
+	tw(r, dur, {Size = UDim2.fromScale(2.8, 2.8 * ratio)}, Enum.EasingStyle.Quint)
+	tw(r, dur, {BackgroundTransparency = 1}, Enum.EasingStyle.Quad)
+	task.delay(dur + 0.05, function() liveRipples -= 1; pcall(function() r:Destroy() end) end)
+end
+
 local shimmers = {}
-local function applyShimmer(obj, c1, c2, speed)
+function applyShimmer(obj, c1, c2, speed)
 	if shimmers[obj] then return end
 	local grad = new("UIGradient", {
 		Name = "ShimmerGrad", Rotation = 25, Offset = Vector2.new(-1, 0),
@@ -194,7 +317,7 @@ local function applyShimmer(obj, c1, c2, speed)
 	local tween = tw(grad, speed or 1.3, {Offset = Vector2.new(1, 0)}, Enum.EasingStyle.Linear, Enum.EasingDirection.In, true)
 	shimmers[obj] = {grad, tween}
 end
-local function stopShimmer(obj)
+function stopShimmer(obj)
 	local d = shimmers[obj]
 	if d then
 		pcall(function() d[2]:Cancel() end)
@@ -204,27 +327,49 @@ local function stopShimmer(obj)
 end
 
 local btnState = setmetatable({}, {__mode = "k"})
-local function bindHover(b)
+function bindHover(b)
+	b.ClipsDescendants = true
+	local function getScale(st)
+		if not st.us then st.us = new("UIScale", {Scale = 1}, b) end
+		return st.us
+	end
 	b.MouseEnter:Connect(function()
 		local st = btnState[b]; if not st then return end
 		st.hover = true
 		tw(b, 0.12, {BackgroundColor3 = st.bg:Lerp(WHITE, 0.1)})
+		if st.soft then tw(getScale(st), 0.18, {Scale = 1.03}, Enum.EasingStyle.Quad)
+		else tw(getScale(st), 0.5, {Scale = 1.05}, Enum.EasingStyle.Elastic) end
+		playSfx("hover")
 	end)
 	b.MouseLeave:Connect(function()
 		local st = btnState[b]; if not st then return end
 		st.hover = false
 		tw(b, 0.15, {BackgroundColor3 = st.bg})
+		if st.us then
+			if st.soft then tw(st.us, 0.2, {Scale = 1}, Enum.EasingStyle.Quad)
+			else tw(st.us, 0.55, {Scale = 1}, Enum.EasingStyle.Elastic) end
+		end
 	end)
-	b.MouseButton1Down:Connect(function()
+	b.MouseButton1Down:Connect(function(x, y)
 		local st = btnState[b]; if not st then return end
 		tw(b, 0.08, {BackgroundColor3 = st.bg:Lerp(Color3.new(0, 0, 0), 0.15)})
+		tw(getScale(st), 0.09, {Scale = st.soft and 0.96 or 0.9}, Enum.EasingStyle.Quad)
+		playSfx("click")
+	end)
+	onPress(b, function(p)
+		local st = btnState[b]
+		if st and not st.noRipple then ripple(b, p.X, p.Y) end
 	end)
 	b.MouseButton1Up:Connect(function()
 		local st = btnState[b]; if not st then return end
 		tw(b, 0.12, {BackgroundColor3 = st.hover and st.bg:Lerp(WHITE, 0.1) or st.bg})
+		if st.us then
+			if st.soft then tw(st.us, 0.2, {Scale = st.hover and 1.03 or 1}, Enum.EasingStyle.Quad)
+			else tw(st.us, 0.6, {Scale = st.hover and 1.05 or 1}, Enum.EasingStyle.Elastic) end
+		end
 	end)
 end
-local function mkBtn(parent, props, bg, bgT, txt)
+function mkBtn(parent, props, bg, bgT, txt)
 	props = props or {}
 	props.AutoButtonColor = false
 	props.BorderSizePixel = 0
@@ -238,7 +383,7 @@ local function mkBtn(parent, props, bg, bgT, txt)
 	bindHover(b)
 	return b
 end
-local function setBtn(b, bg, bgT, txt)
+function setBtn(b, bg, bgT, txt)
 	local st = btnState[b]; if not st then return end
 	st.bg = bg
 	tw(b, 0.15, {
@@ -248,19 +393,19 @@ local function setBtn(b, bg, bgT, txt)
 	})
 end
 
-local function commas(n)
+function commas(n)
 	local str = tostring(math.floor(tonumber(n) or 0))
 	local out = str:reverse():gsub("(%d%d%d)", "%1,"):reverse()
 	if out:sub(1, 1) == "," then out = out:sub(2) end
 	return out
 end
 
-local function enumItem(enumName, itemName)
+function enumItem(enumName, itemName)
 	local ok, v = pcall(function() return Enum[enumName][itemName] end)
 	if ok and typeof(v) == "EnumItem" then return v end
 	return nil
 end
-local function setParam(p, name, value) return (pcall(function() p[name] = value end)) end
+function setParam(p, name, value) return (pcall(function() p[name] = value end)) end
 
 local m = {
 	["runanimation"] = "run", ["climbanimation"] = "climb", ["jumpanimation"] = "jump", ["fallanimation"] = "fall",
@@ -289,7 +434,7 @@ local HISTORY_FILE = "FeUgcAnim_History.json"
 local HISTORY_MAX = 30
 local PRESETS_FILE = "FeUgcAnim_Presets.json"
 
-local function loadJSON(file)
+function loadJSON(file)
 	local ok, content = pcall(function()
 		if isfile and not isfile(file) then return nil end
 		return readfile(file)
@@ -300,11 +445,11 @@ local function loadJSON(file)
 	end
 	return {}
 end
-local function saveJSON(file, data)
+function saveJSON(file, data)
 	pcall(function() writefile(file, hs:JSONEncode(data)) end)
 end
 local queued = {}
-local function queueSave(file, data)
+function queueSave(file, data)
 	if queued[file] then return end
 	queued[file] = true
 	task.delay(1.5, function()
@@ -333,9 +478,9 @@ task.spawn(function()
 	end
 end)
 
-local function normType(t) return (string.lower(tostring(t or "")):gsub("[%s_%-]", "")) end
+function normType(t) return (string.lower(tostring(t or "")):gsub("[%s_%-]", "")) end
 
-local function classifyItem(item)
+function classifyItem(item)
 	local n = tonumber(item.AssetType)
 	if n and ASSET_TYPE_IDS[n] then return ASSET_TYPE_IDS[n] end
 	local lt = normType(item.AssetType)
@@ -351,7 +496,7 @@ local function classifyItem(item)
 	return nil
 end
 
-local function mapBundleItems(items)
+function mapBundleItems(items)
 	local map = {}
 	for _, item in ipairs(items or {}) do
 		local slot = classifyItem(item)
@@ -368,7 +513,7 @@ local function mapBundleItems(items)
 	return map
 end
 
-local function slotToDescProp(assetType)
+function slotToDescProp(assetType)
 	local lt = normType(assetType)
 	if lt:find("idle") and not lt:find("swim") then return "IdleAnimation"
 	elseif lt:find("walk") then return "WalkAnimation"
@@ -381,7 +526,7 @@ local function slotToDescProp(assetType)
 	return "IdleAnimation"
 end
 
-local function fetchAnimations(id, bundleId, assetType)
+function fetchAnimations(id, bundleId, assetType)
 	local t, ser = {}, {}
 	local descProp = slotToDescProp(assetType)
 	pcall(function()
@@ -423,7 +568,7 @@ local function fetchAnimations(id, bundleId, assetType)
 	return t, ser
 end
 
-local function get(id, bundleId, assetType)
+function get(id, bundleId, assetType)
 	local sid = tostring(id)
 	if assetCache[sid] then return assetCache[sid] end
 	local cached = fileCache[sid]
@@ -456,13 +601,13 @@ local function get(id, bundleId, assetType)
 	return t
 end
 
-local function clearAssetCache(id)
+function clearAssetCache(id)
 	local sid = tostring(id)
 	assetCache[sid], fileCache[sid] = nil, nil
 	queueSave(CACHE_FILE_NAME, fileCache)
 end
 
-local function getSpecificTrack(fetchedTracks, targetType)
+function getSpecificTrack(fetchedTracks, targetType)
 	if #fetchedTracks == 0 then return nil end
 	if targetType == "swimidleanimation" then
 		for _, tr in ipairs(fetchedTracks) do
@@ -477,7 +622,7 @@ local function getSpecificTrack(fetchedTracks, targetType)
 	return fetchedTracks[1]
 end
 
-local function getTracksFor(payload, slot)
+function getTracksFor(payload, slot)
 	if payload.Direct then
 		if not payload.Tracks then
 			local out = {}
@@ -500,11 +645,11 @@ local function getTracksFor(payload, slot)
 	return spec and {spec} or {}
 end
 
-local function preloadAnimations(list)
+function preloadAnimations(list)
 	if #list > 0 then pcall(function() cp:PreloadAsync(list) end) end
 end
 
-local function findStoredEntry(key)
+function findStoredEntry(key)
 	local e = savedBookmarks[key]
 	if type(e) == "table" and e.Items then return e end
 	for _, h in ipairs(historyList) do
@@ -513,7 +658,7 @@ local function findStoredEntry(key)
 	return nil
 end
 
-local function getDetails(id)
+function getDetails(id)
 	local key = tostring(id)
 	if detailsCache[key] then return detailsCache[key] end
 	local stored = findStoredEntry(key)
@@ -530,7 +675,7 @@ local function getDetails(id)
 	return nil
 end
 
-local function equipMap(character, slotMap, persist)
+function equipMap(character, slotMap, persist)
 	if not character then return 0 end
 	local animate = character:FindFirstChild("Animate") or character:WaitForChild("Animate", 5)
 	local human = character:FindFirstChildOfClass("Humanoid")
@@ -565,7 +710,7 @@ local function equipMap(character, slotMap, persist)
 	return count
 end
 
-local function applyBundleItemsToCharacter(items)
+function applyBundleItemsToCharacter(items)
 	local char = lp.Character
 	if not char then return 0 end
 	local slotMap, toLoad = {}, {}
@@ -584,7 +729,7 @@ local function applyBundleItemsToCharacter(items)
 end
 
 local capturing = {}
-local function captureBundleData(id)
+function captureBundleData(id)
 	local key = tostring(id)
 	if capturing[key] then return end
 	capturing[key] = true
@@ -650,7 +795,7 @@ task.spawn(function()
 	end
 end)
 
-local function recordHistory(id, name)
+function recordHistory(id, name)
 	if not id then return end
 	local key = tostring(id)
 	local oldItems, oldAnims
@@ -673,7 +818,7 @@ local function recordHistory(id, name)
 	if onHistoryChanged then onHistoryChanged() end
 end
 
-local function wearBundle(bundleId, bundleName, onDone)
+function wearBundle(bundleId, bundleName, onDone)
 	task.spawn(function()
 		local details = getDetails(bundleId)
 		if details and lp.Character then
@@ -687,7 +832,7 @@ local function wearBundle(bundleId, bundleName, onDone)
 	end)
 end
 
-local function initAutoEquip(char)
+function initAutoEquip(char)
 	if not char then return end
 	task.spawn(function()
 		local animate = char:WaitForChild("Animate", 5)
@@ -705,8 +850,16 @@ track(lp.CharacterAdded:Connect(initAutoEquip))
 
 local badgeRefs, fetchingMeta = {}, {}
 
--- FIX: read both PriceStatus and ItemStatus, treat Price == 0 as free
-local function seedMeta(entry)
+function priceFromInfo(info)
+	local price = tonumber(info.PriceInRobux)
+	if price == 0 then return "free", 0 end
+	if price then return "paid", price end
+	if info.IsForSale == false then return "off", nil end
+	if info.IsForSale == true and info.IsLimited ~= true and info.IsLimitedUnique ~= true then return "free", 0 end
+	return nil, nil
+end
+
+function seedMeta(entry)
 	if type(entry) ~= "table" or not entry.Id then return nil end
 	local key = tostring(entry.Id)
 	local mt = metaCache[key] or {}
@@ -728,7 +881,7 @@ local function seedMeta(entry)
 	return mt
 end
 
-local function ensureMeta(id, needCreator)
+function ensureMeta(id, needCreator)
 	local key = tostring(id)
 	local mt = metaCache[key]
 	if mt and (mt.fetched or (mt.kind and (not needCreator or mt.creator))) then return end
@@ -740,11 +893,9 @@ local function ensureMeta(id, needCreator)
 		local mm = metaCache[key] or {}
 		mm.fetched = true
 		if ok and type(info) == "table" then
-			local price = tonumber(info.PriceInRobux)
-			if mm.kind == nil then
-				if price == 0 then mm.kind, mm.amount = "free", 0
-				elseif price then mm.kind, mm.amount = "paid", price
-				else mm.kind = (info.IsForSale == false) and "off" or "unknown" end
+			if mm.kind == nil or mm.kind == "unknown" then
+				local k, a = priceFromInfo(info)
+				mm.kind, mm.amount = k or "unknown", a
 			end
 			if not mm.creator and type(info.Creator) == "table" and info.Creator.Name then
 				mm.creator = tostring(info.Creator.Name)
@@ -757,7 +908,7 @@ local function ensureMeta(id, needCreator)
 	end)
 end
 
-local function applyBadge(label, meta)
+function applyBadge(label, meta)
 	local kind = meta and meta.kind
 	local text, bg, fg
 	if kind == "paid" then text, bg, fg = "R$ " .. commas(meta.amount), C.green, Color3.fromRGB(20, 20, 22)
@@ -769,14 +920,14 @@ local function applyBadge(label, meta)
 	tw(label, 0.2, {BackgroundColor3 = bg, TextColor3 = fg})
 end
 
-local function bindBadge(label, id)
+function bindBadge(label, id)
 	local key = tostring(id)
 	badgeRefs[key] = badgeRefs[key] or {}
 	table.insert(badgeRefs[key], label)
 	applyBadge(label, metaCache[key])
 end
 
-local function mkBadge(parent, props)
+function mkBadge(parent, props)
 	props = props or {}
 	props.BackgroundColor3 = C.surfaceHi
 	props.AutomaticSize = Enum.AutomaticSize.X
@@ -791,14 +942,13 @@ local function mkBadge(parent, props)
 	return b
 end
 
--- FIX: min/max are aliases for price_min/price_max
 local KEY_ALIASES = {
 	cat = "category", cats = "category",
 	min = "price_min", max = "price_max",
 	pricemin = "price_min", pricemax = "price_max",
 	minprice = "price_min", maxprice = "price_max",
 }
-local VALID_KEYS = {sort = true, price_min = true, price_max = true, price = true, creator = true, sale = true, category = true, has = true, sales = true, period = true, limit = true, is = true}
+local VALID_KEYS = {sort = true, price_min = true, price_max = true, price = true, creator = true, sale = true, category = true, sales = true, period = true, limit = true, is = true}
 local SORT_ALIASES = {
 	mostfavorited = "MostFavorited", pricelowtohigh = "PriceLowToHigh", pricehightolow = "PriceHighToLow", recentlycreated = "RecentlyCreated",
 	rel = "Relevance", relevance = "Relevance", relevant = "Relevance",
@@ -824,12 +974,8 @@ local PERIOD_ALIASES = {
 	week = "PastWeek", ["7d"] = "PastWeek", month = "PastMonth", ["30d"] = "PastMonth", all = "AllTime", alltime = "AllTime",
 }
 local LIMITS = {10, 28, 30, 60, 120}
-local HAS_ALIASES = {
-	idle = "idleanimation", walk = "walkanimation", run = "runanimation", jump = "jumpanimation",
-	fall = "fallanimation", climb = "climbanimation", swim = "swimanimation",
-}
 
-local function parseQuery(text)
+function parseQuery(text)
 	text = text or ""
 	local tags, words = {}, {}
 	local function addTag(k, v)
@@ -849,7 +995,7 @@ local function parseQuery(text)
 	for word in rest:gmatch("%S+") do
 		local k, v = word:match("^([%a_]+):(.+)$")
 		if k and addTag(k, v) then
-			-- consumed
+
 		else
 			words[#words + 1] = word
 		end
@@ -857,7 +1003,7 @@ local function parseQuery(text)
 	return {keyword = table.concat(words, " "), tags = tags}
 end
 
-local function buildQuery(q)
+function buildQuery(q)
 	local parts = {}
 	if q.keyword ~= "" then parts[#parts + 1] = q.keyword end
 	for _, tg in ipairs(q.tags) do
@@ -868,7 +1014,7 @@ local function buildQuery(q)
 	return table.concat(parts, " ")
 end
 
-local function interpretTag(tab, key, val)
+function interpretTag(tab, key, val)
 	key = KEY_ALIASES[key] or key
 	local v = (string.lower(val):gsub("_", ""))
 	local saved = (tab ~= "Discover")
@@ -903,10 +1049,6 @@ local function interpretTag(tab, key, val)
 		if tab == "Saved" and (v == "fav" or v == "favorite" or v == "favorites" or v == "starred") then return true, "fav" end
 		if saved and (v == "free" or v == "paid" or v == "offsale" or v == "off") then return true, (v == "off" and "offsale" or v) end
 		return false
-	elseif key == "has" then
-		if not saved then return false end
-		local slot = HAS_ALIASES[v]
-		return slot ~= nil, slot
 	elseif saved then
 		return false
 	elseif key == "sale" then
@@ -931,7 +1073,7 @@ local function interpretTag(tab, key, val)
 	return false
 end
 
-local function compileQuery(tab, q)
+function compileQuery(tab, q)
 	local spec = {keyword = q.keyword, issues = {}}
 	for _, tg in ipairs(q.tags) do
 		local ok, v = interpretTag(tab, tg.key, tg.val)
@@ -948,20 +1090,20 @@ local function compileQuery(tab, q)
 		elseif tg.key == "period" then spec.period = v
 		elseif tg.key == "limit" then spec.limit = v
 		elseif tg.key == "is" then spec.is = v
-		elseif tg.key == "has" then spec.has = v
 		end
 	end
 	return spec
 end
 
--- FIX: don't send 0 to MinPrice / MaxPrice (Roblox treats 0 as "no filter")
-local function buildParams(spec)
+function buildParams(spec)
 	local p = CatalogSearchParams.new()
 	setParam(p, "SearchKeyword", spec.keyword or "")
 	setParam(p, "BundleTypes", {Enum.BundleType.Animations})
-	setParam(p, "IncludeOffSale", not spec.saleOnly)
+	local priceFiltered = spec.min ~= nil or spec.max ~= nil
+	setParam(p, "IncludeOffSale", (not spec.saleOnly) and not priceFiltered)
 	setParam(p, "Limit", spec.limit or 120)
-	local sortName = spec.sort or (((spec.keyword or "") == "") and "RecentlyCreated" or "Relevance")
+	local freeOnly = spec.max ~= nil and spec.max == 0
+	local sortName = spec.sort or (freeOnly and "PriceLowToHigh") or (((spec.keyword or "") == "") and "RecentlyCreated" or "Relevance")
 	local e = enumItem("CatalogSortType", sortName)
 	if e then setParam(p, "SortType", e) end
 	if spec.min and spec.min > 0 then setParam(p, "MinPrice", spec.min) end
@@ -980,8 +1122,58 @@ local function buildParams(spec)
 	return p
 end
 
--- FIX: strict filter when a price filter is active; exclude items with unknown price
-local function passesClientFilter(entry, spec)
+local priceTried = {}
+function resolveUnknownPrices(items)
+	local queue = {}
+	for _, entry in ipairs(items) do
+		if type(entry) == "table" and entry.Id then
+			local key = tostring(entry.Id)
+			local mt = metaCache[key]
+			if not mt and entry.Kind then
+				mt = {kind = entry.Kind, amount = entry.Amount, creator = entry.Creator}
+				metaCache[key] = mt
+			end
+			if not (mt and mt.kind) or mt.kind == "unknown" then mt = seedMeta(entry) end
+			if (not (mt and mt.kind) or mt.kind == "unknown") and not priceTried[key] then
+				queue[#queue + 1] = key
+			end
+		end
+	end
+	if #queue == 0 then return end
+	local nextI, running = 1, 0
+	local function worker()
+		while true do
+			local key = queue[nextI]
+			if not key then break end
+			nextI += 1
+			local info
+			for attempt = 1, 2 do
+				local ok, res = pcall(function() return mps:GetProductInfo(tonumber(key), Enum.InfoType.Bundle) end)
+				if ok and type(res) == "table" then info = res; break end
+				task.wait(0.4)
+			end
+			if info then
+				priceTried[key] = true
+				local mm = metaCache[key] or {}
+				local k, a = priceFromInfo(info)
+				mm.kind, mm.amount = k or "unknown", a
+				if not mm.creator and type(info.Creator) == "table" and info.Creator.Name then
+					mm.creator = tostring(info.Creator.Name)
+				end
+				metaCache[key] = mm
+			end
+		end
+		running -= 1
+	end
+	for _ = 1, math.min(12, #queue) do
+		running += 1
+		task.spawn(worker)
+	end
+	local t0 = os.clock()
+	while running > 0 and os.clock() - t0 < 15 do task.wait(0.05) end
+end
+
+function passesClientFilter(entry, spec)
 	if type(entry) ~= "table" or not entry.Id then return false end
 	local mt = seedMeta(entry)
 	local wantPrice = spec and (spec.min ~= nil or spec.max ~= nil)
@@ -997,7 +1189,7 @@ local function passesClientFilter(entry, spec)
 	return true
 end
 
-local function savedAmount(v)
+function savedAmount(v)
 	local mt = metaCache[tostring(v.Id)]
 	local kind = (mt and mt.kind) or v.Kind
 	local amount = (mt and mt.amount) or v.Amount
@@ -1006,7 +1198,7 @@ local function savedAmount(v)
 	return nil
 end
 
-local function extraFilter(v, spec)
+function extraFilter(v, spec)
 	if spec.is == "fav" and not v.Fav then return false end
 	if spec.is == "free" or spec.is == "paid" or spec.is == "offsale" then
 		local mt = metaCache[tostring(v.Id)]
@@ -1014,14 +1206,10 @@ local function extraFilter(v, spec)
 		local want = spec.is == "offsale" and "off" or spec.is
 		if kind ~= want then return false end
 	end
-	if spec.has then
-		if not v.Items then return false end
-		if not mapBundleItems(v.Items)[spec.has] then return false end
-	end
 	return true
 end
 
-local function buildSavedList(spec)
+function buildSavedList(spec)
 	local list = {}
 	local kw = string.lower(spec.keyword or "")
 	local cr = spec.creator and string.lower(spec.creator) or nil
@@ -1078,7 +1266,7 @@ local function buildSavedList(spec)
 	return list
 end
 
-local function buildHistoryList(spec)
+function buildHistoryList(spec)
 	local list = {}
 	local kw = string.lower(spec.keyword or "")
 	local cr = spec.creator and string.lower(spec.creator) or nil
@@ -1109,6 +1297,16 @@ local function buildHistoryList(spec)
 		list = rev
 	elseif spec.sort == "name" then
 		table.sort(list, function(a, b) return string.lower(a.Name or "") < string.lower(b.Name or "") end)
+	elseif spec.sort == "low" or spec.sort == "high" then
+		local asc = spec.sort == "low"
+		table.sort(list, function(a, b)
+			local pa, pb = savedAmount(a), savedAmount(b)
+			if pa == nil and pb == nil then return false end
+			if pa == nil then return false end
+			if pb == nil then return true end
+			if pa == pb then return false end
+			if asc then return pa < pb else return pa > pb end
+		end)
 	end
 	return list
 end
@@ -1133,19 +1331,21 @@ local AH = s(28)
 
 local playerGui = lp:WaitForChild("PlayerGui", 10) or lp:FindFirstChildOfClass("PlayerGui")
 local parentCandidates = {}
-if playerGui then parentCandidates[#parentCandidates + 1] = playerGui end
+local hiddenUi
 pcall(function()
 	if typeof(gethui) == "function" then
-		local h = gethui()
-		if h then parentCandidates[#parentCandidates + 1] = h end
+		hiddenUi = gethui()
+		if hiddenUi then parentCandidates[#parentCandidates + 1] = hiddenUi end
 	end
 end)
 pcall(function() parentCandidates[#parentCandidates + 1] = game:GetService("CoreGui") end)
+if playerGui then parentCandidates[#parentCandidates + 1] = playerGui end
 
 pcall(function()
 	if playerGui and playerGui:FindFirstChild("StudioAnimStudio") then playerGui.StudioAnimStudio:Destroy() end
 	local cg = game:GetService("CoreGui")
 	if cg and cg:FindFirstChild("StudioAnimStudio") then cg.StudioAnimStudio:Destroy() end
+	if hiddenUi and hiddenUi:FindFirstChild("StudioAnimStudio") then hiddenUi.StudioAnimStudio:Destroy() end
 end)
 
 local g = Instance.new("ScreenGui")
@@ -1181,6 +1381,7 @@ stroke(mf, C.stroke, 1, 0.35)
 
 local topLine = new("Frame", {Size = UDim2.new(1, 0, 0, s(2)), BackgroundColor3 = C.accent2, BackgroundTransparency = 0.3, BorderSizePixel = 0, ZIndex = 3}, mf)
 
+applyShimmer(topLine, Color3.fromRGB(105, 105, 110), WHITE, 2.6)
 local top = new("Frame", {Name = "Top", Size = UDim2.new(1, 0, 0, TOPH), BackgroundTransparency = 1, Active = true}, mf)
 local logo = new("Frame", {Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(0, PAD, 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 0.1, BorderSizePixel = 0}, top)
 corner(logo, s(9))
@@ -1197,6 +1398,8 @@ local tabSaved = mkBtn(seg, {Text = "Saved", Size = UDim2.fromScale(1 / 4, 1), P
 local tabRecent = mkBtn(seg, {Text = "Recent", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(2 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
 local tabPresets = mkBtn(seg, {Text = "Presets", Size = UDim2.fromScale(1 / 4, 1), Position = UDim2.fromScale(3 / 4, 0), ZIndex = 2, TextSize = s(13)}, C.surface, 1, C.textMuted)
 
+for _, tb in ipairs({tabDiscover, tabSaved, tabRecent, tabPresets}) do btnState[tb].noRipple = true end
+
 local closeBtn = mkBtn(top, {Text = "×", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(30), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(20)}, C.surface, 0.2, C.textDim)
 corner(closeBtn, s(8))
 local minBtn = mkBtn(top, {Text = "–", Size = UDim2.fromOffset(s(30), s(30)), Position = UDim2.new(1, -PAD - s(66), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(18)}, C.surface, 0.2, C.textDim)
@@ -1209,20 +1412,278 @@ local sbW = LW - helpW - searchW - gap4 * 2
 local sbBox = new("Frame", {Size = UDim2.fromOffset(sbW, s(38)), BackgroundColor3 = C.surface, BackgroundTransparency = 0.25, BorderSizePixel = 0}, left)
 corner(sbBox, s(10))
 stroke(sbBox, C.stroke, 1, 0.55)
+
+local sbClip = new("Frame", {Name = "SbClip", BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromOffset(1, 1), ClipsDescendants = true, Active = false}, sbBox)
 local sb = new("TextBox", {
 	Size = UDim2.new(1, -s(44), 1, 0), Position = UDim2.fromOffset(s(14), 0), BackgroundTransparency = 1, Text = "",
 	PlaceholderText = "Search…  try sort:price_high_to_low price_max:500",
 	ClearTextOnFocus = false, Font = Enum.Font.Gotham, TextSize = s(15),
 	TextColor3 = C.text, PlaceholderColor3 = C.textMuted, TextXAlignment = Enum.TextXAlignment.Left, ClipsDescendants = true,
-}, sbBox)
+}, sbClip)
+local sbTap = new("TextButton", {Name = "SbTap", BackgroundTransparency = 1, BorderSizePixel = 0, Text = "", AutoButtonColor = false, Size = UDim2.new(1, -s(36), 1, 0), ZIndex = 5}, sbBox)
+sbTap.Activated:Connect(function() pcall(function() sb:CaptureFocus() end) end)
 local clearBtn = mkBtn(sbBox, {Text = "×", Size = UDim2.fromOffset(s(26), s(26)), Position = UDim2.new(1, -s(30), 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), TextSize = s(17), Visible = false}, C.surfaceHi, 0.35, C.textDim)
 round(clearBtn)
+
+do
+	local TextService = game:GetService("TextService")
+	local FONT, SIZE = sb.Font, sb.TextSize
+	local TEXT_COL = sb.TextColor3
+	local placeholderStr = sb.PlaceholderText
+	sb.PlaceholderText = ""
+	pcall(function() sb.ShowNativeInput = false end)
+	sb.TextTransparency = 1
+
+	local layer = new("Frame", {Name = "TypeFX", BackgroundTransparency = 1, BorderSizePixel = 0, Position = sb.Position, Size = sb.Size, ZIndex = 4, Active = false}, sbBox)
+	local fallLayer = new("Frame", {Name = "FallFX", BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), ZIndex = 60, Active = false}, mf)
+	local phLbl = new("TextLabel", {
+		BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Text = placeholderStr, Font = FONT, TextSize = SIZE, TextColor3 = C.textMuted,
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2, Active = false,
+	}, layer)
+	local blobH = SIZE + s(2)
+	local blob = new("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(s(2), blobH),
+		BackgroundColor3 = WHITE, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1,
+	}, layer)
+	corner(blob, s(3))
+
+	local wCache, wCount = {}, 0
+	local function measure(str)
+		local w = wCache[str]
+		if w then return w end
+		local ok, v = pcall(function() return TextService:GetTextSize(str, SIZE, FONT, Vector2.new(100000, 100000)).X end)
+		w = ok and v or (#str * SIZE * 0.55)
+		wCount += 1
+		if wCount > 800 then wCache, wCount = {}, 0 end
+		wCache[str] = w
+		return w
+	end
+	local barW = measure("|")
+	local function widthOf(str)
+		if str == "" then return 0 end
+		return measure(str .. "|") - barW
+	end
+
+	local chars, curText = {}, ""
+	local pxs, lastOff = {[0] = 0}, 0
+	local focused = false
+	local blobX
+	local lastActive = os.clock()
+
+	local function relayout(animate)
+		local n = #chars
+		local acc = ""
+		pxs = {[0] = 0}
+		for i = 1, n do
+			acc = acc .. chars[i].ch
+			pxs[i] = widthOf(acc)
+		end
+		local vw = math.max(layer.AbsoluteSize.X, 10)
+		local pad4 = s(6)
+		lastOff = (pxs[n] > vw - pad4) and (vw - pad4 - pxs[n]) or 0
+		for i = 1, n do
+			local rec = chars[i]
+			local x = pxs[i - 1] + lastOff
+			local w = pxs[i] - pxs[i - 1]
+			rec.x, rec.w = x, w
+			rec.lbl.Size = UDim2.fromOffset(math.max(w, 2) + 2, SIZE + 4)
+			rec.lbl.Visible = (x + w > -4) and (x < vw + 4)
+			if rec.fresh then
+				rec.lbl.Position = UDim2.new(0, x, 0.5, 0)
+			elseif animate then
+				tw(rec.lbl, 0.4, {Position = UDim2.new(0, x, 0.5, 0)}, Enum.EasingStyle.Back)
+			else
+				rec.lbl.Position = UDim2.new(0, x, 0.5, 0)
+			end
+		end
+	end
+
+	local function caretIndex()
+		local cur = sb.CursorPosition
+		if cur == nil or cur < 1 then return #chars end
+		local k = select(1, pcall(utf8.len, sb.Text, 1, cur - 1)) and utf8.len(sb.Text, 1, cur - 1) or (cur - 1)
+		return math.clamp(k or (cur - 1), 0, #chars)
+	end
+
+	local blobW = s(2)
+	local function blockW()
+		return s(2)
+	end
+	local function moveCaret(immediate)
+		lastActive = os.clock()
+		local x = (pxs[caretIndex()] or 0) + lastOff
+		local w = blockW()
+		if immediate or blobX == nil then
+			blobX, blobW = x, w
+			blob.Position = UDim2.new(0, x, 0.5, 0)
+			blob.Size = UDim2.fromOffset(w, blobH)
+			return
+		end
+		if math.abs(x - blobX) < 0.5 and math.abs(w - blobW) < 0.5 then return end
+		local lo = math.min(blobX, x)
+		local hi = math.max(blobX + blobW, x + w)
+		blob.Position = UDim2.new(0, lo, 0.5, 0)
+		blob.Size = UDim2.fromOffset(hi - lo, blobH)
+		blobX, blobW = x, w
+		tw(blob, 1.5, {Position = UDim2.new(0, x, 0.5, 0), Size = UDim2.fromOffset(w, blobH)}, Enum.EasingStyle.Quint)
+	end
+
+	local function makeChar(ch)
+		local lbl = new("TextLabel", {
+			BackgroundTransparency = 1, BorderSizePixel = 0, Text = ch, Font = FONT, TextSize = SIZE, TextColor3 = TEXT_COL,
+			TextXAlignment = Enum.TextXAlignment.Left, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0),
+			Size = UDim2.fromOffset(SIZE, SIZE + 4), TextTransparency = 1, ZIndex = 3, Active = false,
+		}, layer)
+		local us = new("UIScale", {Scale = 0.35}, lbl)
+		return {ch = ch, lbl = lbl, us = us, fresh = true, x = 0, w = 0}
+	end
+
+	local falling = {}
+	local function cancelTweens(o)
+		local slots = tweenSlots[o]
+		if slots then for _, r in pairs(slots) do r.cancelled = true end end
+	end
+	local function dropChar(rec)
+		local lbl = rec.lbl
+		if not lbl.Parent then return end
+		cancelTweens(lbl); cancelTweens(rec.us)
+		local f = mf.AbsoluteSize.X / math.max(mf.Size.X.Offset, 1)
+		local c = (lbl.AbsolutePosition + lbl.AbsoluteSize / 2 - mf.AbsolutePosition) / f
+		lbl.AnchorPoint = Vector2.new(0.5, 0.5)
+		lbl.Position = UDim2.fromOffset(c.X, c.Y)
+		lbl.TextColor3 = C.accent2
+		lbl.Visible = true
+		lbl.ZIndex = 61
+		lbl.Parent = fallLayer
+		falling[#falling + 1] = {
+			l = lbl, x = c.X, y = c.Y, t = 0,
+			vx = (math.random() - 0.5) * 110 * scale, vy = -(40 + math.random() * 110) * scale, rv = (math.random() - 0.5) * 600,
+		}
+	end
+	track(rs.RenderStepped:Connect(function(dt)
+		for i = #falling, 1, -1 do
+			local f = falling[i]
+			local l = f.l
+			f.t += dt
+			if f.t > 0.85 or not l.Parent then
+				pcall(function() l:Destroy() end)
+				falling[i] = falling[#falling]
+				falling[#falling] = nil
+			else
+				f.vy += 1500 * scale * dt
+				f.x += f.vx * dt
+				f.y += f.vy * dt
+				l.Position = UDim2.fromOffset(f.x, f.y)
+				l.Rotation += f.rv * dt
+				l.TextTransparency = math.clamp((f.t - 0.25) / 0.55, 0, 1)
+			end
+		end
+
+		local now = os.clock()
+		if focused and mf.Visible and mf.BackgroundTransparency < 0.5 then
+			local idle = now - lastActive
+			if idle < 0.5 then
+				blob.BackgroundTransparency = 0
+			else
+				blob.BackgroundTransparency = (math.floor((idle - 0.5) / 0.5) % 2 == 0) and 1 or 0
+			end
+		end
+		local bx, bw = blob.Position.X.Offset, blob.Size.X.Offset
+		local blobOn = focused and blob.BackgroundTransparency < 0.9
+		for i = 1, #chars do
+			local rec = chars[i]
+			local cover = false
+			if cover ~= rec.dark then
+				rec.dark = cover
+				rec.lbl.TextColor3 = cover and C.bg or TEXT_COL
+			end
+		end
+	end))
+
+	local function toList(str)
+		local t = {}
+		local ok = pcall(function() for _, cp in utf8.codes(str) do t[#t + 1] = utf8.char(cp) end end)
+		if not ok then
+			t = {}
+			for i = 1, #str do t[i] = str:sub(i, i) end
+		end
+		return t
+	end
+
+	local function onText()
+		local newText = sb.Text
+		if newText == curText then return end
+		local nl = toList(newText)
+		local old = chars
+		local no, nn = #old, #nl
+
+		local p = 0
+		while p < no and p < nn and old[p + 1].ch == nl[p + 1] do p += 1 end
+		local q = 0
+		while q < no - p and q < nn - p and old[no - q].ch == nl[nn - q] do q += 1 end
+
+		local removed, added, nc = {}, {}, {}
+		for i = 1, p do nc[#nc + 1] = old[i] end
+		for i = p + 1, no - q do removed[#removed + 1] = old[i] end
+		for i = p + 1, nn - q do
+			local rec = makeChar(nl[i])
+			nc[#nc + 1] = rec
+			added[#added + 1] = rec
+		end
+		for i = no - q + 1, no do nc[#nc + 1] = old[i] end
+
+		for _, r in ipairs(removed) do dropChar(r) end
+		chars, curText = nc, newText
+		relayout(true)
+
+		for idx, rec in ipairs(added) do
+			local function pop()
+				if not rec.lbl.Parent then return end
+				rec.hold = os.clock() + 0.35
+				rec.lbl.Position = UDim2.new(0, rec.x, 0.5, -s(12))
+				tw(rec.lbl, 0.6, {Position = UDim2.new(0, rec.x, 0.5, 0)}, Enum.EasingStyle.Elastic)
+				tw(rec.lbl, 0.14, {TextTransparency = 0})
+				tw(rec.us, 0.65, {Scale = 1}, Enum.EasingStyle.Elastic)
+			end
+			rec.fresh = false
+			if idx == 1 then pop() else task.delay(math.min((idx - 1) * 0.015, 0.3), pop) end
+		end
+
+		if #added > 0 then playSfx("type") end
+		if #removed > 0 then playSfx("delete") end
+		tw(phLbl, newText == "" and 0.3 or 0.12, {TextTransparency = newText == "" and 0 or 1})
+		moveCaret(false)
+	end
+
+	sb:GetPropertyChangedSignal("Text"):Connect(onText)
+	sb:GetPropertyChangedSignal("CursorPosition"):Connect(function() moveCaret(false) end)
+
+	local sbStroke = sbBox:FindFirstChildOfClass("UIStroke")
+	local sbScale = new("UIScale", {Scale = 1}, sbBox)
+	sb.Focused:Connect(function()
+		focused = true
+		tw(sbScale, 0.6, {Scale = 1.02}, Enum.EasingStyle.Elastic)
+		tw(sbBox, 0.2, {BackgroundTransparency = 0.1})
+		if sbStroke then tw(sbStroke, 0.2, {Transparency = 0.05, Color = C.accent2}) end
+		blob.BackgroundTransparency = 0
+		lastActive = os.clock()
+		moveCaret(true)
+		playSfx("click", 0.6)
+	end)
+	sb.FocusLost:Connect(function()
+		focused = false
+		blob.BackgroundTransparency = 1
+		tw(sbScale, 0.6, {Scale = 1}, Enum.EasingStyle.Elastic)
+		tw(sbBox, 0.25, {BackgroundTransparency = 0.25})
+		if sbStroke then tw(sbStroke, 0.25, {Transparency = 0.55, Color = C.stroke}) end
+	end)
+end
 local searchBtn = mkBtn(left, {Text = "Search", Size = UDim2.fromOffset(searchW, s(38)), Position = UDim2.fromOffset(sbW + gap4, 0), TextSize = s(15)}, C.surfaceHi, 0.15, C.text)
 corner(searchBtn, s(10))
 local helpBtn = mkBtn(left, {Text = "?", Size = UDim2.fromOffset(helpW, s(38)), Position = UDim2.fromOffset(sbW + gap4 * 2 + searchW, 0), TextSize = s(16)}, C.surface, 0.25, C.textDim)
 corner(helpBtn, s(10))
 
-local function mkRow(y, h)
+function mkRow(y, h)
 	local row = new("ScrollingFrame", {
 		Position = UDim2.fromOffset(0, y), Size = UDim2.fromOffset(LW, h), BackgroundTransparency = 1, BorderSizePixel = 0,
 		ScrollBarThickness = 0, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.X,
@@ -1265,6 +1726,27 @@ local gridMsg = new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransp
 gridMsg.Position = UDim2.fromOffset(0, GRID_Y)
 gridMsg.Size = UDim2.fromOffset(LW, GRID_H)
 
+do
+	local sbStrokeR = sbBox:FindFirstChildOfClass("UIStroke")
+	local normalCol, normalStroke = sbBox.BackgroundColor3, sbStrokeR and sbStrokeR.Color
+	local redCol, redStroke = Color3.fromRGB(255, 120, 125), Color3.fromRGB(255, 170, 170)
+	local isRed = false
+	local function update()
+		local want = (gridMsg.Visible and string.sub(gridMsg.Text, 1, 3) == "No ")
+			or (presetEmptyG ~= nil and presetEmptyG.Visible and string.find(presetEmptyG.Text, "No presets", 1, true) ~= nil)
+		if want == isRed then return end
+		isRed = want
+		tw(sbBox, 0.25, {BackgroundColor3 = want and redCol or normalCol})
+		if sbStrokeR and normalStroke then tw(sbStrokeR, 0.25, {Color = want and redStroke or normalStroke}) end
+	end
+	sb.FocusLost:Connect(function()
+		task.delay(0.3, function() if isRed and sbStrokeR then tw(sbStrokeR, 0.2, {Color = redStroke}) end end)
+	end)
+	searchRedCheck = update
+	gridMsg:GetPropertyChangedSignal("Visible"):Connect(update)
+	gridMsg:GetPropertyChangedSignal("Text"):Connect(update)
+end
+
 local helpPanel = new("Frame", {Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, ClipsDescendants = true, ZIndex = 20}, left)
 corner(helpPanel, s(12))
 local helpScroll = new("ScrollingFrame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = s(3), ScrollBarImageColor3 = C.surfaceHi, CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 21}, helpPanel)
@@ -1284,7 +1766,7 @@ local HELP_TEXT = table.concat({
 	'',
 	'<b>Saved tab</b>',
 	'<font color="#B0B0B2">sort:</font> newest  oldest  name  price_low_to_high  price_high_to_low  favorites',
-	'<font color="#B0B0B2">is:</font> favorite  free  paid  offsale     <font color="#B0B0B2">has:</font> idle  walk  run  jump  fall  climb  swim',
+	'<font color="#B0B0B2">is:</font> favorite  free  paid  offsale',
 	'<font color="#B0B0B2">Recent tab:</font> same filters except is:favorite',
 	'',
 	'<b>Presets tab</b>',
@@ -1313,10 +1795,10 @@ local innerW = RW - IP * 2
 local VPH = s(200)
 
 local masterViewport = new("ViewportFrame", {
-	Position = UDim2.fromOffset(IP, IP), Size = UDim2.fromOffset(innerW, VPH), BackgroundColor3 = C.overlay, BackgroundTransparency = 0.15, BorderSizePixel = 0,
+	Position = UDim2.fromOffset(IP, IP), Size = UDim2.fromOffset(innerW, VPH), BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0,
 	Ambient = Color3.fromRGB(160, 160, 165), LightColor = WHITE, LightDirection = Vector3.new(-1, -1.5, -1), ClipsDescendants = true,
 }, rightP)
-corner(masterViewport, s(12)); stroke(masterViewport, C.stroke, 1, 0.5)
+corner(masterViewport, s(12))
 local hintLabel = new("TextLabel", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "Select a bundle\nto preview it here", Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textMuted, ZIndex = 3}, masterViewport)
 local previewShimmer = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 0.5, BorderSizePixel = 0, Visible = false, ZIndex = 5}, masterViewport)
 corner(previewShimmer, s(12)); applyShimmer(previewShimmer, C.overlay, C.surface)
@@ -1334,14 +1816,52 @@ local starBtn = mkBtn(rightP, {Text = "☆", Size = UDim2.fromOffset(s(38), s(38
 corner(starBtn, s(9))
 
 local ySlots = yInfo + s(48) + s(6)
-local slotGrid = new("Frame", {Position = UDim2.fromOffset(IP, ySlots), Size = UDim2.fromOffset(innerW, s(66)), BackgroundTransparency = 1}, rightP)
+local slotWrap = new("Frame", {Position = UDim2.fromOffset(IP, ySlots), Size = UDim2.fromOffset(innerW, s(66)), BackgroundTransparency = 1}, rightP)
 local cellW = math.floor((innerW - s(6) * 3) / 4)
+local slotInd = new("Frame", {Size = UDim2.fromOffset(cellW, s(30)), BackgroundColor3 = C.surfaceHi, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1}, slotWrap)
+corner(slotInd, s(8))
+local slotGrid = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 2}, slotWrap)
 new("UIGridLayout", {CellSize = UDim2.fromOffset(cellW, s(30)), CellPadding = UDim2.fromOffset(s(6), s(6)), SortOrder = Enum.SortOrder.LayoutOrder}, slotGrid)
 local slotButtons = {}
 for i, slot in ipairs(buttonOrder) do
 	local b = mkBtn(slotGrid, {Text = shortNames[slot], LayoutOrder = i, TextSize = s(14)}, C.surface, 0.5, C.textMuted)
 	corner(b, s(8))
+	btnState[b].noRipple = true
 	slotButtons[slot] = b
+end
+
+local slotIdx = {}
+for i, sl in ipairs(buttonOrder) do slotIdx[sl] = i end
+local slotCol, slotRow, slotShown, slotGen = 0, 0, false, 0
+
+function moveSlotIndicator(slot)
+	local i = slot and slotIdx[slot]
+	if not i then
+		if slotShown then
+			slotShown = false
+			tw(slotInd, 0.2, {BackgroundTransparency = 1})
+		end
+		return
+	end
+	local col, row = (i - 1) % 4, math.floor((i - 1) / 4)
+	local gap = s(6)
+	local target = UDim2.fromOffset(col * (cellW + gap), row * (s(30) + gap))
+	slotGen += 1
+	local my = slotGen
+	if not slotShown then
+		slotShown = true
+		slotInd.Position = target
+		slotInd.Size = UDim2.fromOffset(cellW, s(30))
+		tw(slotInd, 0.25, {BackgroundTransparency = 0.05})
+	elseif col ~= slotCol or row ~= slotRow then
+		local dx, dy = math.abs(col - slotCol), math.abs(row - slotRow)
+		tw(slotInd, 0.34, {Position = target}, Enum.EasingStyle.Back)
+		tw(slotInd, 0.12, {Size = UDim2.fromOffset(cellW + math.min(dx, 3) * math.floor(cellW * 0.3), s(30) + dy * s(10))}, Enum.EasingStyle.Quad)
+		task.delay(0.12, function()
+			if my == slotGen then tw(slotInd, 0.45, {Size = UDim2.fromOffset(cellW, s(30))}, Enum.EasingStyle.Elastic) end
+		end)
+	end
+	slotCol, slotRow = col, row
 end
 
 local yAct = ySlots + s(66) + s(12)
@@ -1384,6 +1904,7 @@ local toastGen = 0
 toast = function(text, kind)
 	toastGen = toastGen + 1
 	local myGen = toastGen
+	playSfx(kind == "bad" and "bad" or "ok")
 	local col = (kind == "bad" and C.red) or (kind == "ok" and C.accent2) or C.accent2
 	toastLbl.Text = text
 	toastStroke.Color = col
@@ -1415,7 +1936,7 @@ spinConn = rs.RenderStepped:Connect(function(dt)
 end)
 track(spinConn)
 
-local function buildRig(vpFrame)
+function buildRig(vpFrame)
 	local wm = vpFrame:FindFirstChildOfClass("WorldModel")
 	if wm then wm:ClearAllChildren() else wm = new("WorldModel", {}, vpFrame) end
 	local char = lp.Character or lp.CharacterAdded:Wait()
@@ -1449,7 +1970,7 @@ local function buildRig(vpFrame)
 	return clone, animator
 end
 
-local function tryPlayTrack(animator, animation, looped)
+function tryPlayTrack(animator, animation, looped)
 	local ok, pt = pcall(function()
 		local tr = animator:LoadAnimation(animation)
 		tr.Looped = looped
@@ -1465,7 +1986,7 @@ local function tryPlayTrack(animator, animation, looped)
 	return true, pt
 end
 
-local function setPreviewState(state, slot, n)
+function setPreviewState(state, slot, n)
 	local label = (slot and shortNames[slot]) and string.upper(shortNames[slot]) or ""
 	if state == "empty" then
 		statusChip.Text, statusChip.TextColor3 = "NO BUNDLE", C.textMuted
@@ -1489,16 +2010,17 @@ local function setPreviewState(state, slot, n)
 	end
 end
 
-local function refreshSlotButtons()
+function refreshSlotButtons()
 	for slot, b in pairs(slotButtons) do
 		local has = currentBundleItems[slot] ~= nil
-		if has and slot == selectedSlot then setBtn(b, C.surfaceHi, 0, C.text)
+		if has and slot == selectedSlot then setBtn(b, C.surfaceHi, 1, C.text)
 		elseif has then setBtn(b, C.surface, 0.2, C.text)
 		else setBtn(b, C.surface, 0.5, C.textMuted) end
 	end
+	moveSlotIndicator((selectedSlot and currentBundleItems[selectedSlot]) and selectedSlot or nil)
 end
 
-local function setActionsEnabled(on)
+function setActionsEnabled(on)
 	if on then
 		setBtn(wearSelBtn, C.surfaceHi, 0.15, C.text)
 		setBtn(wearAllBtn, C.surfaceHi, 0.15, C.text)
@@ -1508,7 +2030,7 @@ local function setActionsEnabled(on)
 	end
 end
 
-local function refreshActiveInfo()
+function refreshActiveInfo()
 	if not activeBundle then
 		nameLabel.Text = "No bundle selected"
 		creatorLabel.Text = "Pick one from the list"
@@ -1565,13 +2087,13 @@ onMetaChanged = function(key)
 	end
 end
 
-local function updateSelection()
+function updateSelection()
 	for _, c in ipairs(cards) do
 		if c.box.Parent then c.restore() end
 	end
 end
 
-local function runMasterPlayback(myGen, payload, slot, tracks)
+function runMasterPlayback(myGen, payload, slot, tracks)
 	local refetched = false
 	local idx, fails = 1, 0
 	while myGen == masterGen do
@@ -1730,7 +2252,7 @@ resetBtn.MouseButton1Click:Connect(function()
 	toast("Saved animations cleared. Respawn to restore defaults")
 end)
 
-local function toggleBookmark(id, name)
+function toggleBookmark(id, name)
 	local key = tostring(id)
 	local nowSaved
 	if savedBookmarks[key] then
@@ -1757,12 +2279,12 @@ starBtn.MouseButton1Click:Connect(function()
 	if activeBundle then toggleBookmark(activeBundle.Id, activeBundle.Name) end
 end)
 
-local function clearSkeletons()
+function clearSkeletons()
 	for _, f in ipairs(skeletons) do stopShimmer(f); f:Destroy() end
 	table.clear(skeletons)
 end
 
-local function clearGrid()
+function clearGrid()
 	for _, c in ipairs(cards) do
 		if c.skeleton then stopShimmer(c.skeleton) end
 		c.box:Destroy()
@@ -1770,7 +2292,7 @@ local function clearGrid()
 	table.clear(cards)
 end
 
-local function showSkeletons()
+function showSkeletons()
 	clearGrid()
 	clearSkeletons()
 	gridMsg.Visible = false
@@ -1782,14 +2304,14 @@ local function showSkeletons()
 	end
 end
 
-local function showGridMessage(msg)
+function showGridMessage(msg)
 	clearGrid()
 	clearSkeletons()
 	gridMsg.Text = msg
 	gridMsg.Visible = true
 end
 
-local function updatePager(total)
+function updatePager(total)
 	local pages = math.max(1, math.ceil(total / PER_PAGE))
 	local more = (currentTab == "Discover" and catalogCursor ~= nil and not catalogCursor.IsFinished) and true or false
 	pageLbl.Text = "Page " .. currentPageIndex .. " / " .. pages .. (more and "+" or "") .. "  ·  " .. total .. (more and "+" or "") .. " results"
@@ -1800,7 +2322,7 @@ local function updatePager(total)
 end
 
 local cardOrder = 0
-local function buildCard(entry, idx)
+function buildCard(entry, idx)
 	local id = entry.Id
 	local key = tostring(id)
 	seedMeta(entry)
@@ -1817,8 +2339,13 @@ local function buildCard(entry, idx)
 	corner(box, s(12))
 	local boxStroke = stroke(box, C.stroke, 1, 0.5)
 
-	local boxScale = new("UIScale", {Scale = 0.86}, box)
-	tw(boxScale, 0.3 + idx * 0.05, {Scale = 1}, Enum.EasingStyle.Back)
+	local boxScale = new("UIScale", {Scale = 0.3}, box)
+	task.delay(math.min((idx - 1) * 0.05, 0.5), function()
+		if boxScale.Parent then
+			tw(boxScale, 0.7, {Scale = 1}, Enum.EasingStyle.Elastic)
+			if idx <= 3 then playSfx("pop", 0.8, 0.4) end
+		end
+	end)
 
 	local skeleton = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.surface, BackgroundTransparency = 0.15, BorderSizePixel = 0, ZIndex = 2}, box)
 	corner(skeleton, s(12)); applyShimmer(skeleton, C.panel, C.surfaceHi)
@@ -1872,14 +2399,28 @@ local function buildCard(entry, idx)
 	cards[#cards + 1] = record
 	record.restore()
 
+	local hovering = false
 	hit.MouseEnter:Connect(function()
+		hovering = true
 		tw(box, 0.12, {BackgroundColor3 = C.surface})
+		tw(boxScale, 0.55, {Scale = 1.05}, Enum.EasingStyle.Elastic)
 		boxStroke.Color = C.accent2
 		boxStroke.Transparency = 0
+		playSfx("hover", 0.8)
 	end)
 	hit.MouseLeave:Connect(function()
+		hovering = false
 		tw(box, 0.15, {BackgroundColor3 = C.panel})
+		tw(boxScale, 0.6, {Scale = 1}, Enum.EasingStyle.Elastic)
 		record.restore()
+	end)
+	hit.MouseButton1Down:Connect(function(x, y)
+		tw(boxScale, 0.09, {Scale = 0.95}, Enum.EasingStyle.Quad)
+		playSfx("click", 0.8)
+	end)
+	onPress(hit, function(p) ripple(box, p.X, p.Y, WHITE, 0.82, 4) end)
+	hit.MouseButton1Up:Connect(function()
+		tw(boxScale, 0.6, {Scale = hovering and 1.05 or 1}, Enum.EasingStyle.Elastic)
 	end)
 	hit.MouseButton1Click:Connect(function() inspectBundle(entry) end)
 
@@ -1958,6 +2499,14 @@ drawGridPage = function(dataList)
 	updatePager(#dataList)
 end
 
+do
+	local drawRaw = drawGridPage
+	drawGridPage = function(...)
+		drawRaw(...)
+		playSfx("page")
+	end
+end
+
 refreshTags = function(q, spec)
 	for _, p in ipairs(tagPills) do p:Destroy() end
 	table.clear(tagPills)
@@ -1976,6 +2525,7 @@ refreshTags = function(q, spec)
 		}, bad and C.badBg or C.pillBg, 0.25, bad and C.badTx or C.pillTx)
 		corner(pillBtn, math.floor(TAG_H / 2))
 		pad(pillBtn, s(15), s(15))
+		btnState[pillBtn].soft = true; btnState[pillBtn].noRipple = true
 		table.insert(tagPills, pillBtn)
 
 		pillBtn.MouseButton1Click:Connect(function()
@@ -2021,6 +2571,17 @@ local CHIP_SETS = {
 		{label = "Cheapest", tag = "sort:pricelowtohigh"},
 		{label = "Featured", tag = "category:featured"},
 		{label = "Sale",     tag = "sale:on"},
+		{label = "Best sellers", tag = "sort:bestselling"},
+		{label = "Priciest", tag = "sort:pricehightolow"},
+		{label = "Under 100", tag = "price:0-100"},
+		{label = "Under 500", tag = "price:0-500"},
+		{label = "100–500", tag = "price:100-500"},
+		{label = "Premium", tag = "category:premium"},
+		{label = "Collectibles", tag = "category:collectibles"},
+		{label = "Community", tag = "category:community"},
+		{label = "Recommended", tag = "category:recommended"},
+		{label = "This week", tag = "period:week"},
+		{label = "This month", tag = "period:month"},
 	},
 	Saved = {
 		{label = "Favorites", tag = "is:favorite"},
@@ -2030,6 +2591,8 @@ local CHIP_SETS = {
 		{label = "Free",      tag = "is:free"},
 		{label = "Cheapest",  tag = "sort:pricelowtohigh"},
 		{label = "Offsale",   tag = "is:offsale"},
+		{label = "Paid", tag = "is:paid"},
+		{label = "Priciest", tag = "sort:pricehightolow"},
 	},
 	Presets = {
 		{label = "Newest", tag = "sort:newest"},
@@ -2043,6 +2606,8 @@ local CHIP_SETS = {
 		{label = "Free",     tag = "is:free"},
 		{label = "Paid",     tag = "is:paid"},
 		{label = "Cheapest", tag = "sort:pricelowtohigh"},
+		{label = "Priciest", tag = "sort:pricehightolow"},
+		{label = "Offsale", tag = "is:offsale"},
 	},
 }
 for tabName, set in pairs(CHIP_SETS) do
@@ -2054,6 +2619,7 @@ for tabName, set in pairs(CHIP_SETS) do
 		}, C.surface, 0.35, C.textDim)
 		corner(b, math.floor(CHIP_H / 2))
 		pad(b, s(14), s(14))
+		btnState[b].soft = true; btnState[b].noRipple = true
 		chipButtons[tabName][c.tag] = b
 
 		b.MouseButton1Click:Connect(function()
@@ -2079,7 +2645,6 @@ for tabName, set in pairs(CHIP_SETS) do
 	end
 end
 
--- Suggestion values now use underscores for the sort prices
 local applySuggestionRef
 local TAG_VALUES = {
 	sort = {"relevance", "newest", "mostfavorited", "bestselling", "price_low_to_high", "price_high_to_low"},
@@ -2093,19 +2658,39 @@ local TAG_VALUES = {
 	period = {"day", "week", "month", "alltime"},
 	limit = {"10", "28", "30", "60", "120"},
 	is = {"favorite", "free", "paid", "offsale"},
-	has = {"idle", "walk", "run", "jump", "fall", "climb", "swim"},
 }
 local SORT_SAVED_VALUES = {"newest", "oldest", "name", "price_low_to_high", "price_high_to_low", "favorites"}
 local SORT_RECENT_VALUES = {"newest", "oldest", "name"}
 local KEYS_DISCOVER = {"sort", "price", "price_min", "price_max", "creator", "sale", "category", "sales", "period", "limit"}
-local KEYS_SAVED = {"sort", "price", "price_min", "price_max", "creator", "is", "has"}
+local KEYS_SAVED = {"sort", "price", "price_min", "price_max", "creator", "is"}
 local KEYS_PRESETS = {"sort"}
-local KEYS_RECENT = {"sort", "price", "price_min", "price_max", "creator", "is", "has"}
+local KEYS_RECENT = {"sort", "price", "price_min", "price_max", "creator", "is"}
 
-local suggestStrip = new("Frame", {
+local suggestStrip = new("CanvasGroup", {
 	Name = "Suggest", Position = UDim2.fromOffset(PAD, TOPH - s(34)), Size = UDim2.fromOffset(LW, s(30)),
-	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.08, BorderSizePixel = 0, Visible = false, ZIndex = 60,
+	BackgroundColor3 = C.overlay, BackgroundTransparency = 0.08, BorderSizePixel = 0, Visible = false, ZIndex = 60, GroupTransparency = 1,
 }, mf)
+local STRIP_Y = TOPH - s(34)
+local stripShown, stripGen = false, 0
+function showStrip()
+	stripGen += 1
+	if stripShown and suggestStrip.Visible then return end
+	stripShown = true
+	suggestStrip.Visible = true
+	suggestStrip.Position = UDim2.fromOffset(PAD, STRIP_Y + s(8))
+	tw(suggestStrip, 0.32, {Position = UDim2.fromOffset(PAD, STRIP_Y)}, Enum.EasingStyle.Back)
+	tw(suggestStrip, 0.18, {GroupTransparency = 0}, Enum.EasingStyle.Quad)
+end
+function hideStrip()
+	if not stripShown then suggestStrip.Visible = false; return end
+	stripShown = false
+	stripGen += 1
+	local my = stripGen
+	tw(suggestStrip, 0.16, {Position = UDim2.fromOffset(PAD, STRIP_Y + s(6)), GroupTransparency = 1}, Enum.EasingStyle.Quad)
+	task.delay(0.18, function()
+		if my == stripGen and not stripShown then suggestStrip.Visible = false end
+	end)
+end
 corner(suggestStrip, s(10)); stroke(suggestStrip, C.stroke, 1, 0.4)
 local suggestRow = new("ScrollingFrame", {
 	Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
@@ -2117,7 +2702,7 @@ pad(suggestRow, s(5), s(5), 0, 0)
 
 local currentSuggestions = {}
 
-local function getSuggestions()
+function getSuggestions()
 	local text = sb.Text
 	local token = text:match("(%S*)$") or ""
 	local before = text:sub(1, #text - #token)
@@ -2179,14 +2764,13 @@ local function getSuggestions()
 	return out
 end
 
--- Suggestions always show (when the textbox has text), not just on focus
-local function refreshSuggestions()
+function refreshSuggestions()
+	if not sb:IsFocused() or sb.Text == "" then hideStrip(); return end
+	currentSuggestions = getSuggestions()
+	if #currentSuggestions == 0 then hideStrip(); return end
 	for _, c in ipairs(suggestRow:GetChildren()) do
 		if c:IsA("GuiObject") then c:Destroy() end
 	end
-	if sb.Text == "" then suggestStrip.Visible = false; return end
-	currentSuggestions = getSuggestions()
-	if #currentSuggestions == 0 then suggestStrip.Visible = false; return end
 	new("TextLabel", {
 		Text = "Tab ⇥", LayoutOrder = 0, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, s(22)),
 		BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = s(12), TextColor3 = C.textMuted, ZIndex = 62,
@@ -2199,7 +2783,7 @@ local function refreshSuggestions()
 		corner(b, s(11)); pad(b, s(10), s(10))
 		b.MouseButton1Down:Connect(function() applySuggestionRef(sg) end)
 	end
-	suggestStrip.Visible = true
+	showStrip()
 end
 
 applySuggestionRef = function(sg)
@@ -2215,9 +2799,16 @@ applySuggestionRef = function(sg)
 end
 
 sb:GetPropertyChangedSignal("Text"):Connect(refreshSuggestions)
+sb.Focused:Connect(refreshSuggestions)
+sb.FocusLost:Connect(function()
+
+	task.delay(0.15, function()
+		if not sb:IsFocused() then hideStrip() end
+	end)
+end)
 
 track(uis.InputBegan:Connect(function(input)
-	if input.KeyCode == Enum.KeyCode.Tab and suggestStrip.Visible and currentSuggestions[1] then
+	if input.KeyCode == Enum.KeyCode.Tab and sb:IsFocused() and suggestStrip.Visible and currentSuggestions[1] then
 		applySuggestionRef(currentSuggestions[1])
 	end
 end))
@@ -2238,9 +2829,14 @@ do
 	pad(presetPanel, s(8), s(8), s(8), s(8))
 
 	presetEmpty = new("TextLabel", {
-		Position = UDim2.fromOffset(0, GRID_Y), Size = UDim2.fromOffset(LW, GRID_H), BackgroundTransparency = 1, Text = "",
-		Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textMuted, TextWrapped = true, Visible = false, ZIndex = 4,
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(LW / 2, GRID_Y + GRID_H / 2),
+		Size = UDim2.fromOffset(math.min(LW - s(40), s(320)), s(128)), BackgroundColor3 = C.surface, BackgroundTransparency = 0.2, BorderSizePixel = 0,
+		Text = "", RichText = true, Font = Enum.Font.GothamSemibold, TextSize = s(15), TextColor3 = C.textDim, TextWrapped = true, Visible = false, ZIndex = 4,
 	}, left)
+	corner(presetEmpty, s(14)); stroke(presetEmpty, C.stroke, 1, 0.45); pad(presetEmpty, s(16), s(16), s(12), s(12))
+	presetEmptyG = presetEmpty
+	presetEmpty:GetPropertyChangedSignal("Visible"):Connect(function() if searchRedCheck then searchRedCheck() end end)
+	presetEmpty:GetPropertyChangedSignal("Text"):Connect(function() if searchRedCheck then searchRedCheck() end end)
 
 	saveCurrentBtn = mkBtn(chipsRow, {
 		Text = "+ Save current", AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, CHIP_H),
@@ -2486,10 +3082,10 @@ do
 		for i, p in ipairs(list) do buildRow(p, i) end
 		pageLbl.Text = #list .. (#list == 1 and " preset" or " presets")
 		if #presetList == 0 then
-			presetEmpty.Text = "No presets yet\nWear some animations, then tap\n“+ Save current”"
+			presetEmpty.Text = "<b>No presets yet</b>\nWear some animations, then tap\n“+ Save current”"
 			presetEmpty.Visible = true
 		elseif #list == 0 then
-			presetEmpty.Text = "No presets match"
+			presetEmpty.Text = "<b>No presets match</b>\nTry a different name"
 			presetEmpty.Visible = true
 		else
 			presetEmpty.Visible = false
@@ -2541,8 +3137,26 @@ runSearch = function(text)
 	presetEmpty.Visible = false
 
 	if currentTab ~= "Discover" then
-		savedTabList = (currentTab == "Saved") and buildSavedList(spec) or buildHistoryList(spec)
-		drawGridPage(savedTabList)
+		local function buildAndDraw()
+			savedTabList = (currentTab == "Saved") and buildSavedList(spec) or buildHistoryList(spec)
+			drawGridPage(savedTabList)
+		end
+		local needPrice = spec.min ~= nil or spec.max ~= nil or spec.is == "free" or spec.is == "paid" or spec.is == "offsale" or spec.sort == "low" or spec.sort == "high"
+		if needPrice then
+			local src = {}
+			if currentTab == "Saved" then
+				for _, v in pairs(savedBookmarks) do if type(v) == "table" and v.Id then src[#src + 1] = v end end
+			else
+				for _, v in ipairs(historyList) do src[#src + 1] = v end
+			end
+			task.spawn(function()
+				resolveUnknownPrices(src)
+				if myGen ~= searchGen then return end
+				buildAndDraw()
+			end)
+		else
+			buildAndDraw()
+		end
 		return
 	end
 
@@ -2561,10 +3175,27 @@ runSearch = function(text)
 			return
 		end
 		catalogCursor = pages
-		local page = pages:GetCurrentPage()
 		local filtered = {}
-		for _, entry in ipairs(page) do
-			if passesClientFilter(entry, spec) then filtered[#filtered + 1] = entry end
+		local fetched = 0
+		local wantPrice = spec.min ~= nil or spec.max ~= nil
+		while true do
+			local page = catalogCursor:GetCurrentPage()
+			fetched += 1
+			if wantPrice then resolveUnknownPrices(page) end
+			local sawOverMax = false
+			for _, entry in ipairs(page) do
+				if passesClientFilter(entry, spec) then
+					filtered[#filtered + 1] = entry
+				elseif wantPrice and spec.max == 0 and spec.sort == nil then
+
+					local mt = seedMeta(entry)
+					if mt and mt.kind == "paid" and (mt.amount or 0) > 0 then sawOverMax = true end
+				end
+			end
+			if myGen ~= searchGen then return end
+			if #filtered > 0 or not wantPrice or sawOverMax or fetched >= 6 or catalogCursor.IsFinished then break end
+			local okAdv = pcall(function() catalogCursor:AdvanceToNextPageAsync() end)
+			if not okAdv or myGen ~= searchGen then break end
 		end
 		if myGen ~= searchGen then return end
 		searchResults = filtered
@@ -2577,7 +3208,8 @@ runSearch = function(text)
 	end)
 end
 
-local function setTab(tab)
+local tabIdx, tabGen = 0, 0
+function setTab(tab)
 	if currentTab == tab then return end
 	currentTab = tab
 	local order = {Discover = 0, Saved = 1, Recent = 2, Presets = 3}
@@ -2585,7 +3217,17 @@ local function setTab(tab)
 	for name, b in pairs(btns) do
 		setBtn(b, C.surface, 1, name == tab and C.text or C.textMuted)
 	end
-	tw(tabIndicator, 0.2, {Position = UDim2.new(order[tab] / 4, s(order[tab] == 0 and 2 or 1), 0, s(2))})
+	local idx = order[tab]
+	local dist = math.abs(idx - tabIdx)
+	tabIdx = idx
+	tabGen += 1
+	local my = tabGen
+
+	tw(tabIndicator, 0.34, {Position = UDim2.new(idx / 4, s(idx == 0 and 2 or 1), 0, s(2))}, Enum.EasingStyle.Back)
+	tw(tabIndicator, 0.12, {Size = UDim2.new(1 / 4 + 0.07 * math.min(dist, 3), -s(3), 1, -s(4))}, Enum.EasingStyle.Quad)
+	task.delay(0.12, function()
+		if my == tabGen then tw(tabIndicator, 0.45, {Size = UDim2.new(1 / 4, -s(3), 1, -s(4))}, Enum.EasingStyle.Elastic) end
+	end)
 	runSearch(sb.Text)
 	refreshSuggestions()
 end
@@ -2600,7 +3242,6 @@ end
 
 searchBtn.MouseButton1Click:Connect(function() runSearch(sb.Text) end)
 
--- Enter now also completes the highlighted suggestion if we're inside a tag
 sb.FocusLost:Connect(function(enter)
 	if not enter then return end
 	if suggestStrip.Visible and currentSuggestions[1] then
@@ -2648,10 +3289,24 @@ nextBtn.MouseButton1Click:Connect(function()
 			local ok = pcall(function() catalogCursor:AdvanceToNextPageAsync() end)
 			pagingBusy = false
 			if not ok then toast("Couldn't load more results", "bad"); return end
-			local page = catalogCursor:GetCurrentPage()
 			local spec = activeSpec or {}
-			for _, e in ipairs(page) do
-				if passesClientFilter(e, spec) then searchResults[#searchResults + 1] = e end
+			local before = #searchResults
+			local tries = 0
+			while true do
+				local page = catalogCursor:GetCurrentPage()
+				if spec.min ~= nil or spec.max ~= nil then resolveUnknownPrices(page) end
+				for _, e in ipairs(page) do
+					if passesClientFilter(e, spec) then searchResults[#searchResults + 1] = e end
+				end
+				tries += 1
+				if #searchResults > before or catalogCursor.IsFinished or tries >= 5 then break end
+				if not pcall(function() catalogCursor:AdvanceToNextPageAsync() end) then break end
+			end
+			if #searchResults == before then
+				toast("No more matching results", "bad")
+				pageLbl.Text = "Page " .. currentPageIndex
+				drawGridPage(searchResults)
+				return
 			end
 			currentPageIndex += 1
 			drawGridPage(searchResults)
@@ -2680,8 +3335,10 @@ pad(helpScroll, s(14), s(14), s(10), s(10))
 
 local introTargets = nil
 
-local function hideToPill()
+function hideToPill()
 	introTargets = collectFade(mf)
+	local us = mf:FindFirstChildOfClass("UIScale")
+	if us then tw(us, 0.24, {Scale = 0.9}, Enum.EasingStyle.Quad) end
 	for _, tg in ipairs(introTargets) do
 		local props
 		if tg.obj.BackgroundTransparency < 1 then props = {BackgroundTransparency = 1} end
@@ -2695,13 +3352,15 @@ local function hideToPill()
 		mf.Visible = false
 		pill.Visible = true
 		pill.Size = UDim2.fromOffset(0, 0)
-		tw(pill, 0.22, {Size = UDim2.fromOffset(s(58), s(58))}, Enum.EasingStyle.Back)
+		tw(pill, 0.5, {Size = UDim2.fromOffset(s(58), s(58))}, Enum.EasingStyle.Elastic)
 	end)
 end
 
-local function showFromPill()
+function showFromPill()
 	pill.Visible = false
 	mf.Visible = true
+	local us = mf:FindFirstChildOfClass("UIScale")
+	if us then tw(us, 0.6, {Scale = 1}, Enum.EasingStyle.Elastic) end
 	local targets = introTargets or collectFade(mf)
 	for _, tg in ipairs(targets) do
 		if tg.obj.Parent then
@@ -2720,26 +3379,64 @@ closeBtn.MouseButton1Click:Connect(hideToPill)
 minBtn.MouseButton1Click:Connect(hideToPill)
 pill.MouseButton1Click:Connect(showFromPill)
 
-local dragging, dragStart, startPos
+local guiSvc = game:GetService("GuiService")
+local DRAG_THRESHOLD = 4
+local KEEP_VISIBLE = 90
+local drag = {active = false, started = false, input = nil, startPt = nil, grab = Vector2.zero}
+
+local function pointerPos(input)
+	if input and input.UserInputType == Enum.UserInputType.Touch then
+		return Vector2.new(input.Position.X, input.Position.Y) + guiSvc:GetGuiInset()
+	end
+	return uis:GetMouseLocation()
+end
+
+local function clampCenter(center, from)
+	local gs = g.AbsoluteSize
+	local half = mf.AbsoluteSize / 2
+	local xLo, xHi = KEEP_VISIBLE - half.X, gs.X - KEEP_VISIBLE + half.X
+	local yLo, yHi = half.Y, gs.Y - KEEP_VISIBLE * 0.5 + half.Y
+	if from then
+		xLo, xHi = math.min(xLo, from.X), math.max(xHi, from.X)
+		yLo, yHi = math.min(yLo, from.Y), math.max(yHi, from.Y)
+	end
+	return Vector2.new(math.clamp(center.X, xLo, xHi), math.clamp(center.Y, yLo, yHi))
+end
+
 top.InputBegan:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = true
-		dragStart = input.Position
-		startPos = mf.Position
-	end
+	if drag.active then return end
+	local t = input.UserInputType
+	if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then return end
+	drag.active, drag.started, drag.input = true, false, input
+	drag.startPt = pointerPos(input)
+	drag.startCenter = mf.AbsolutePosition + mf.AbsoluteSize / 2
 end)
-track(uis.InputChanged:Connect(function(input)
-	if not dragging then return end
-	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-		local delta = input.Position - dragStart
-		mf.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-	end
-end))
+
 track(uis.InputEnded:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = false
+	if not drag.active then return end
+	local t = input.UserInputType
+	if input == drag.input or (t == Enum.UserInputType.MouseButton1 and drag.input.UserInputType == Enum.UserInputType.MouseButton1) then
+		drag.active, drag.started, drag.input = false, false, nil
 	end
 end))
+
+pcall(function() rs:UnbindFromRenderStep("UgcAnimStudioDrag") end)
+rs:BindToRenderStep("UgcAnimStudioDrag", Enum.RenderPriority.Camera.Value + 2, function()
+	if not drag.active then return end
+	if not g.Parent then drag.active = false; return end
+	if not mf.Visible then drag.active, drag.started = false, false; return end
+	local pt = pointerPos(drag.input)
+	if not drag.started then
+		if (pt - drag.startPt).Magnitude < DRAG_THRESHOLD then return end
+
+		drag.started = true
+		drag.startPt = pt
+		drag.startCenter = mf.AbsolutePosition + mf.AbsoluteSize / 2
+		drag.limitFrom = drag.startCenter
+	end
+	local c = clampCenter(drag.startCenter + (pt - drag.startPt), drag.limitFrom)
+	mf.Position = UDim2.fromOffset(math.round(c.X), math.round(c.Y))
+end)
 
 track(uis.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then return end
@@ -2766,6 +3463,7 @@ env.UgcAnimStudioCleanup = function()
 		shimmers[obj] = nil
 	end
 	if masterTrack then pcall(function() masterTrack:Stop(0) end) end
+	pcall(function() rs:UnbindFromRenderStep("UgcAnimStudioDrag") end)
 	tweenShutdown()
 	pcall(function() g:Destroy() end)
 end
