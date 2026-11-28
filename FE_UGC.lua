@@ -187,13 +187,36 @@ function collectFade(root)
 	local list = {}
 	local function collect(obj)
 		local isText = obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")
-		list[#list + 1] = {obj = obj, bgT = obj.BackgroundTransparency, txtT = isText and obj.TextTransparency or nil}
+		local isImg = obj:IsA("ImageLabel") or obj:IsA("ImageButton")
+		list[#list + 1] = {obj = obj, bgT = obj.BackgroundTransparency, txtT = isText and obj.TextTransparency or nil, imgT = isImg and obj.ImageTransparency or nil}
 		for _, c in ipairs(obj:GetChildren()) do
-			if c:IsA("GuiObject") then collect(c) end
+			if c:IsA("GuiObject") then
+				collect(c)
+			elseif c:IsA("UIStroke") then
+				list[#list + 1] = {obj = c, strT = c.Transparency}
+			end
 		end
 	end
 	collect(root)
 	return list
+end
+
+-- props that fade an entry fully out (toHidden) or back to its saved values
+function fadeProps(tg, toHidden)
+	local props
+	local function add(k, saved)
+		local cur = tg.obj[k]
+		local goal = toHidden and 1 or saved
+		if cur ~= goal and (not toHidden or saved < 1) then
+			props = props or {}
+			props[k] = goal
+		end
+	end
+	if tg.strT ~= nil then add("Transparency", tg.strT) end
+	if tg.bgT ~= nil then add("BackgroundTransparency", tg.bgT) end
+	if tg.txtT ~= nil then add("TextTransparency", tg.txtT) end
+	if tg.imgT ~= nil then add("ImageTransparency", tg.imgT) end
+	return props
 end
 
 function corner(p, r) return new("UICorner", {CornerRadius = UDim.new(0, r or s(8))}, p) end
@@ -211,9 +234,9 @@ local SFX = {
 	hover  = {"rbxasset://sounds/clickfast.wav", 0.10, 1.6},
 	type   = {"rbxasset://sounds/clickfast.wav", 0.22, 1.25},
 	delete = {"rbxasset://sounds/snap.mp3", 0.22, 1.7},
-	pop    = {"rbxasset://sounds/impact_water.mp3", 0.16, 1.8},
-	page   = {"rbxasset://sounds/impact_water.mp3", 0.28, 1.25},
-	ok     = {"rbxasset://sounds/electronicpingshort.wav", 0.4, 1.0},
+	pop    = {"rbxasset://sounds/impact_water.mp3", 0.06, 1.8},
+	page   = {"rbxasset://sounds/impact_water.mp3", 0.08, 1.25},
+	ok     = {"rbxasset://sounds/electronicpingshort.wav", 0.4, 2},
 	bad    = {"rbxasset://sounds/bass.mp3", 0.35, 1.0},
 }
 local sfxLast = {}
@@ -2966,32 +2989,109 @@ do
 		playMaster(slot)
 	end
 
-	local function buildRow(p, order)
-		local row = new("Frame", {
-			Size = UDim2.new(1, 0, 0, ROW_H), BackgroundColor3 = C.surface, BackgroundTransparency = 0.3, BorderSizePixel = 0, LayoutOrder = order,
-		}, presetPanel)
-		corner(row, s(10)); stroke(row, C.stroke, 1, 0.6)
-		local rowHit = new("TextButton", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 2}, row)
+	local presetCards = {}
 
-		local prevW, wearW, renW, delW, g4 = s(56), s(44), s(60), s(52), s(4)
-		local blockW = prevW + wearW + renW + delW + g4 * 3 + s(8)
-		local yb = math.floor((ROW_H - s(30)) / 2)
+	local function clearPresetCards()
+		for _, b in ipairs(presetCards) do
+			if b.Parent then b:Destroy() end
+		end
+		table.clear(presetCards)
+	end
+
+	local function buildPresetCard(p, idx)
+		local box = new("ViewportFrame", {
+			Name = "PresetCard", BackgroundColor3 = C.panel, BackgroundTransparency = 0.25, BorderSizePixel = 0, ClipsDescendants = true,
+			Size = UDim2.fromOffset(CW, CH), LayoutOrder = idx,
+			Ambient = Color3.fromRGB(160, 160, 165), LightColor = WHITE, LightDirection = Vector3.new(-1, -1.5, -1),
+		}, gridHolder)
+		presetCards[#presetCards + 1] = box
+		corner(box, s(12))
+		local boxStroke = stroke(box, C.stroke, 1, 0.5)
+
+		local boxScale = new("UIScale", {Scale = 0.3}, box)
+		task.delay(math.min((idx - 1) * 0.05, 0.5), function()
+			if boxScale.Parent then tw(boxScale, 0.7, {Scale = 1}, Enum.EasingStyle.Elastic) end
+		end)
+
+		local skeleton = new("Frame", {Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.surface, BackgroundTransparency = 0.15, BorderSizePixel = 0, ZIndex = 2}, box)
+		corner(skeleton, s(12)); applyShimmer(skeleton, C.panel, C.surfaceHi)
+
+		local cpad = s(6)
+		local presetId = "preset:" .. tostring(p.Id)
+		local function isSelected() return activeBundle ~= nil and activeBundle.Id == presetId end
+		local function restoreStroke()
+			local sel = isSelected()
+			boxStroke.Color = sel and C.accent2 or C.stroke
+			boxStroke.Thickness = sel and 2 or 1
+			boxStroke.Transparency = sel and 0 or 0.5
+		end
+		restoreStroke()
+
+		local hit = new("TextButton", {Size = UDim2.new(1, 0, 1, -(AH + s(12))), BackgroundTransparency = 1, Text = "", ZIndex = 5}, box)
 
 		local nameBox = new("TextBox", {
-			Position = UDim2.fromOffset(s(8), s(6)), Size = UDim2.new(1, -(blockW + s(14)), 0, s(22)), BackgroundColor3 = C.overlay, BackgroundTransparency = 1,
-			BorderSizePixel = 0, Text = p.Name, ClearTextOnFocus = false, Font = Enum.Font.GothamBold, TextSize = s(15), TextColor3 = C.text,
-			TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ClipsDescendants = true, ZIndex = 3,
-		}, row)
+			Position = UDim2.fromOffset(cpad, CH - AH - cpad - s(40)), Size = UDim2.fromOffset(CW - cpad * 2, s(22)),
+			BackgroundColor3 = C.overlay, BackgroundTransparency = 1, BorderSizePixel = 0, Text = p.Name, ClearTextOnFocus = false,
+			Font = Enum.Font.GothamBold, TextSize = s(15), TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd, ClipsDescendants = true, ZIndex = 7,
+		}, box)
 		corner(nameBox, s(6)); pad(nameBox, s(4), s(4))
 		new("TextLabel", {
-			Position = UDim2.fromOffset(s(12), s(30)), Size = UDim2.new(1, -(blockW + s(20)), 0, s(16)), BackgroundTransparency = 1,
-			Text = summary(p), Font = Enum.Font.Gotham, TextSize = s(12), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left,
-			TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 3,
-		}, row)
+			Position = UDim2.fromOffset(cpad + s(4), CH - AH - cpad - s(18)), Size = UDim2.fromOffset(CW - cpad * 2 - s(8), s(16)), BackgroundTransparency = 1,
+			Text = summary(p), Font = Enum.Font.Gotham, TextSize = s(11), TextColor3 = C.textDim, TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 4,
+		}, box)
 
-		nameBox.Focused:Connect(function()
-			tw(nameBox, 0.12, {BackgroundTransparency = 0.25})
+		local badge = new("TextLabel", {
+			Position = UDim2.fromOffset(cpad, cpad), AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, s(18)),
+			BackgroundColor3 = C.overlay, BackgroundTransparency = 0.35, BorderSizePixel = 0, Text = "PRESET", Font = Enum.Font.GothamBold,
+			TextSize = s(10), TextColor3 = C.text, ZIndex = 6,
+		}, box)
+		corner(badge, s(6)); pad(badge, s(6), s(6))
+
+		local renBtn = mkBtn(box, {Text = "📂✏️", Size = UDim2.fromOffset(s(28), s(28)), Position = UDim2.new(1, -s(32), 0, s(4)), TextSize = s(16), ZIndex = 8}, C.overlay, 0.4, C.textDim)
+		round(renBtn)
+
+		local cardActions = new("Frame", {Position = UDim2.fromOffset(cpad, CH - AH - cpad), Size = UDim2.fromOffset(CW - cpad * 2, AH), BackgroundTransparency = 1, ZIndex = 6}, box)
+		local delBtn = mkBtn(cardActions, {Text = "Delete", Size = UDim2.new(0.5, -s(3), 1, 0), TextSize = s(12), ZIndex = 6}, C.badBg, 0.15, C.badTx)
+		corner(delBtn, s(6))
+		local wearBtn = mkBtn(cardActions, {Text = "▶ Wear", Size = UDim2.new(0.5, -s(3), 1, 0), Position = UDim2.new(0.5, s(3), 0, 0), TextSize = s(12), ZIndex = 6}, C.surfaceHi, 0.15, C.text)
+		corner(wearBtn, s(6))
+
+		-- hover / press feel, same as the other cards
+		local hovering = false
+		hit.MouseEnter:Connect(function()
+			hovering = true
+			tw(box, 0.12, {BackgroundColor3 = C.surface})
+			tw(boxScale, 0.55, {Scale = 1.05}, Enum.EasingStyle.Elastic)
+			boxStroke.Color = C.accent2; boxStroke.Transparency = 0
+			playSfx("hover", 0.8)
 		end)
+		hit.MouseLeave:Connect(function()
+			hovering = false
+			tw(box, 0.15, {BackgroundColor3 = C.panel})
+			tw(boxScale, 0.6, {Scale = 1}, Enum.EasingStyle.Elastic)
+			restoreStroke()
+		end)
+		hit.MouseButton1Down:Connect(function()
+			tw(boxScale, 0.09, {Scale = 0.95}, Enum.EasingStyle.Quad)
+			playSfx("click", 0.8)
+		end)
+		onPress(hit, function(pt) ripple(box, pt.X, pt.Y, WHITE, 0.82, 4) end)
+		hit.MouseButton1Up:Connect(function()
+			tw(boxScale, 0.6, {Scale = hovering and 1.05 or 1}, Enum.EasingStyle.Elastic)
+		end)
+		hit.MouseButton1Click:Connect(function()
+			inspectPreset(p)
+			for _, b in ipairs(presetCards) do
+				local st = b.Parent and b:FindFirstChildOfClass("UIStroke")
+				if st and b ~= box then st.Color = C.stroke; st.Thickness = 1; st.Transparency = 0.5 end
+			end
+			restoreStroke()
+		end)
+
+		-- rename
+		nameBox.Focused:Connect(function() tw(nameBox, 0.12, {BackgroundTransparency = 0.25}) end)
 		nameBox.FocusLost:Connect(function()
 			tw(nameBox, 0.12, {BackgroundTransparency = 1})
 			local newName = nameBox.Text
@@ -3003,7 +3103,7 @@ do
 			elseif newName ~= p.Name then
 				p.Name = newName
 				nameBox.Text = newName
-				if activeBundle and activeBundle.IsPreset and activeBundle.Id == "preset:" .. tostring(p.Id) then
+				if activeBundle and activeBundle.IsPreset and activeBundle.Id == presetId then
 					activeBundle.Name = newName
 					refreshActiveInfo()
 				end
@@ -3013,19 +3113,7 @@ do
 				nameBox.Text = newName
 			end
 		end)
-
-		local delBtn = mkBtn(row, {Text = "Delete", Size = UDim2.fromOffset(delW, s(30)), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -s(8), 0, yb), TextSize = s(12), ZIndex = 3}, C.badBg, 0.1, C.badTx)
-		corner(delBtn, s(8))
-		local renBtn = mkBtn(row, {Text = "Rename", Size = UDim2.fromOffset(renW, s(30)), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -(s(8) + delW + g4), 0, yb), TextSize = s(12), ZIndex = 3}, C.surfaceHi, 0.2, C.text)
-		corner(renBtn, s(8))
-		local wearBtn = mkBtn(row, {Text = "Wear", Size = UDim2.fromOffset(wearW, s(30)), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -(s(8) + delW + renW + g4 * 2), 0, yb), TextSize = s(12), ZIndex = 3}, C.surfaceHi, 0.1, C.text)
-		corner(wearBtn, s(8))
-		local previewBtn = mkBtn(row, {Text = "Preview", Size = UDim2.fromOffset(prevW, s(30)), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -(s(8) + delW + renW + wearW + g4 * 3), 0, yb), TextSize = s(12), ZIndex = 3}, C.surfaceHi, 0.1, C.text)
-		corner(previewBtn, s(8))
-		previewBtn.MouseButton1Click:Connect(function() inspectPreset(p) end)
-		rowHit.MouseButton1Click:Connect(function() inspectPreset(p) end)
-
-		renBtn.MouseButton1Click:Connect(function()
+		local function focusName()
 			task.delay(0.03, function()
 				pcall(function()
 					nameBox:CaptureFocus()
@@ -3033,8 +3121,11 @@ do
 					nameBox.CursorPosition = #nameBox.Text + 1
 				end)
 			end)
-		end)
+		end
+		renBtn.MouseButton1Click:Connect(focusName)
+
 		delBtn.MouseButton1Click:Connect(function() showConfirm(p) end)
+
 		local busy = false
 		wearBtn.MouseButton1Click:Connect(function()
 			if busy then return end
@@ -3044,14 +3135,14 @@ do
 			task.spawn(function()
 				local n = equipMap(lp.Character, p.Anims or {}, true)
 				toast(n > 0 and ("Equipped " .. p.Name) or "Couldn't equip that preset", n > 0 and "ok" or "bad")
-				if wearBtn.Parent then wearBtn.Text = "Wear" end
+				if wearBtn.Parent then wearBtn.Text = "▶ Wear" end
 				busy = false
 			end)
 		end)
 
 		if focusNameId == p.Id then
 			focusNameId = nil
-			task.delay(0.12, function()
+			task.delay(0.2, function()
 				pcall(function()
 					nameBox:CaptureFocus()
 					nameBox.SelectionStart = 1
@@ -3059,13 +3150,50 @@ do
 				end)
 			end)
 		end
+
+		-- live preview: cycle through the preset's slots
+		task.spawn(function()
+			task.wait(0.14 * idx)
+			if not box.Parent then return end
+			local function dropSkeleton()
+				if skeleton.Parent then
+					tw(skeleton, 0.25, {BackgroundTransparency = 1})
+					task.delay(0.3, function()
+						stopShimmer(skeleton)
+						skeleton:Destroy()
+					end)
+				end
+			end
+			local usable = {}
+			for _, slot in ipairs(CARD_ORDER) do
+				local l = p.Anims and p.Anims[slot]
+				if type(l) == "table" and #l > 0 then
+					usable[#usable + 1] = {slot = slot, payload = {Id = presetId .. "/" .. slot, Name = p.Name, AssetType = slot, Direct = l}}
+				end
+			end
+			if #usable == 0 then dropSkeleton(); return end
+			local rig, animator = buildRig(box)
+			if not rig or not box.Parent then dropSkeleton(); return end
+			local i, current = 1, nil
+			while box.Parent do
+				local u = usable[i]
+				local list = getTracksFor(u.payload, u.slot)
+				if #list > 0 then
+					if current then pcall(function() current:Stop(0.1) end); current = nil end
+					local ok, played = tryPlayTrack(animator, list[1], #list == 1)
+					if ok then current = played; dropSkeleton() end
+				end
+				task.wait(2.6)
+				i = i % #usable + 1
+			end
+			if current then pcall(function() current:Stop(0) end) end
+		end)
 	end
 
-	renderPresets = function(spec)
+	renderPresets = function(spec, clearOnly)
 		spec = spec or {}
-		for _, c in ipairs(presetPanel:GetChildren()) do
-			if c:IsA("Frame") then c:Destroy() end
-		end
+		clearPresetCards()
+		if clearOnly then return end
 		local kw = string.lower(spec.keyword or "")
 		local list = {}
 		for _, p in ipairs(presetList) do
@@ -3079,8 +3207,24 @@ do
 			for i = #list, 1, -1 do rev[#rev + 1] = list[i] end
 			list = rev
 		end
-		for i, p in ipairs(list) do buildRow(p, i) end
-		pageLbl.Text = #list .. (#list == 1 and " preset" or " presets")
+
+		local pages = math.max(1, math.ceil(#list / PER_PAGE))
+		presetPanel:SetAttribute("Pages", pages)
+		if currentPageIndex > pages then currentPageIndex = pages end
+		if currentPageIndex < 1 then currentPageIndex = 1 end
+
+		local startI = (currentPageIndex - 1) * PER_PAGE + 1
+		local idx = 1
+		for i = startI, math.min(currentPageIndex * PER_PAGE, #list) do
+			buildPresetCard(list[i], idx)
+			idx += 1
+		end
+
+		pageLbl.Text = "Page " .. currentPageIndex .. " / " .. pages .. "  ·  " .. #list .. (#list == 1 and " preset" or " presets")
+		local canPrev, canNext = currentPageIndex > 1, currentPageIndex < pages
+		setBtn(prevBtn, C.surfaceHi, canPrev and 0.3 or 0.7, canPrev and C.text or C.textMuted)
+		setBtn(nextBtn, C.surfaceHi, canNext and 0.3 or 0.7, canNext and C.text or C.textMuted)
+
 		if #presetList == 0 then
 			presetEmpty.Text = "<b>No presets yet</b>\nWear some animations, then tap\n“+ Save current”"
 			presetEmpty.Visible = true
@@ -3122,11 +3266,11 @@ runSearch = function(text)
 	refreshTags(q, spec)
 
 	local isPresets = (currentTab == "Presets")
-	gridHolder.Visible = not isPresets
-	presetPanel.Visible = isPresets
+	gridHolder.Visible = true
+	presetPanel.Visible = false
 	saveCurrentBtn.Visible = isPresets
-	prevBtn.Visible = not isPresets
-	nextBtn.Visible = not isPresets
+	prevBtn.Visible = true
+	nextBtn.Visible = true
 	if isPresets then
 		clearGrid()
 		clearSkeletons()
@@ -3135,6 +3279,7 @@ runSearch = function(text)
 		return
 	end
 	presetEmpty.Visible = false
+	renderPresets({}, true)
 
 	if currentTab ~= "Discover" then
 		local function buildAndDraw()
@@ -3269,12 +3414,26 @@ clearBtn.MouseButton1Click:Connect(function()
 end)
 
 prevBtn.MouseButton1Click:Connect(function()
+	if currentTab == "Presets" then
+		if currentPageIndex <= 1 then return end
+		currentPageIndex -= 1
+		renderPresets(activeSpec or {})
+		playSfx("page")
+		return
+	end
 	if pagingBusy or currentPageIndex <= 1 then return end
 	currentPageIndex -= 1
 	drawGridPage(currentTab ~= "Discover" and savedTabList or searchResults)
 end)
 
 nextBtn.MouseButton1Click:Connect(function()
+	if currentTab == "Presets" then
+		if currentPageIndex >= (presetPanel:GetAttribute("Pages") or 1) then return end
+		currentPageIndex += 1
+		renderPresets(activeSpec or {})
+		playSfx("page")
+		return
+	end
 	if pagingBusy then return end
 	local list = currentTab ~= "Discover" and savedTabList or searchResults
 	local pages = math.max(1, math.ceil(#list / PER_PAGE))
@@ -3333,6 +3492,37 @@ helpBtn.MouseButton1Click:Connect(function()
 end)
 pad(helpScroll, s(14), s(14), s(10), s(10))
 
+-- loading bar: runs while the footer says Searching… / Loading…
+do
+	local barTrack = new("Frame", {
+		Name = "LoadBar", Position = UDim2.new(0, PAD, 0, TOPH - s(1)), Size = UDim2.new(1, -PAD * 2, 0, s(3)),
+		BackgroundColor3 = C.stroke, BackgroundTransparency = 0.6, BorderSizePixel = 0,
+		ClipsDescendants = true, Visible = false, ZIndex = 6,
+	}, mf)
+	round(barTrack)
+	local seg = new("Frame", {
+		Size = UDim2.fromScale(0.35, 1), Position = UDim2.fromScale(-0.35, 0),
+		BackgroundColor3 = C.accent2, BorderSizePixel = 0, ZIndex = 7,
+	}, barTrack)
+	round(seg)
+	local anim
+	local function setLoading(on)
+		if on == barTrack.Visible then return end
+		barTrack.Visible = on
+		if anim then anim:Cancel(); anim = nil end
+		if on then
+			seg.Position = UDim2.fromScale(-0.35, 0)
+			anim = tw(seg, 1.1, {Position = UDim2.fromScale(1, 0)}, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut, true)
+		end
+	end
+	local function sync()
+		local t = pageLbl.Text
+		setLoading(t == "Searching…" or t == "Loading…")
+	end
+	track(pageLbl:GetPropertyChangedSignal("Text"):Connect(sync))
+	sync()
+end
+
 local introTargets = nil
 
 function hideToPill()
@@ -3340,12 +3530,7 @@ function hideToPill()
 	local us = mf:FindFirstChildOfClass("UIScale")
 	if us then tw(us, 0.24, {Scale = 0.9}, Enum.EasingStyle.Quad) end
 	for _, tg in ipairs(introTargets) do
-		local props
-		if tg.obj.BackgroundTransparency < 1 then props = {BackgroundTransparency = 1} end
-		if tg.txtT and tg.obj.TextTransparency < 1 then
-			props = props or {}
-			props.TextTransparency = 1
-		end
+		local props = fadeProps(tg, true)
 		if props then tw(tg.obj, 0.2, props) end
 	end
 	task.delay(0.24, function()
@@ -3364,12 +3549,7 @@ function showFromPill()
 	local targets = introTargets or collectFade(mf)
 	for _, tg in ipairs(targets) do
 		if tg.obj.Parent then
-			local props
-			if tg.obj.BackgroundTransparency ~= tg.bgT then props = {BackgroundTransparency = tg.bgT} end
-			if tg.txtT and tg.obj.TextTransparency ~= tg.txtT then
-				props = props or {}
-				props.TextTransparency = tg.txtT
-			end
+			local props = fadeProps(tg, false)
 			if props then tw(tg.obj, 0.28, props) end
 		end
 	end
@@ -3391,6 +3571,19 @@ local function pointerPos(input)
 	return uis:GetMouseLocation()
 end
 
+local function localCenter()
+	return (mf.AbsolutePosition - g.AbsolutePosition) + mf.AbsoluteSize / 2
+end
+
+local function stopPosTween()
+	local slots = tweenSlots[mf]
+	local rec = slots and slots.Position
+	if rec then
+		rec.p.Position = nil
+		slots.Position = nil
+	end
+end
+
 local function clampCenter(center, from)
 	local gs = g.AbsoluteSize
 	local half = mf.AbsoluteSize / 2
@@ -3408,8 +3601,9 @@ top.InputBegan:Connect(function(input)
 	local t = input.UserInputType
 	if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then return end
 	drag.active, drag.started, drag.input = true, false, input
+	stopPosTween()
 	drag.startPt = pointerPos(input)
-	drag.startCenter = mf.AbsolutePosition + mf.AbsoluteSize / 2
+	drag.startCenter = localCenter()
 end)
 
 track(uis.InputEnded:Connect(function(input)
@@ -3430,8 +3624,9 @@ rs:BindToRenderStep("UgcAnimStudioDrag", Enum.RenderPriority.Camera.Value + 2, f
 		if (pt - drag.startPt).Magnitude < DRAG_THRESHOLD then return end
 
 		drag.started = true
+		stopPosTween()
 		drag.startPt = pt
-		drag.startCenter = mf.AbsolutePosition + mf.AbsoluteSize / 2
+		drag.startCenter = localCenter()
 		drag.limitFrom = drag.startCenter
 	end
 	local c = clampCenter(drag.startCenter + (pt - drag.startPt), drag.limitFrom)
@@ -3494,21 +3689,21 @@ else
 		local targets = collectFade(mf2)
 
 		for _, tg in ipairs(targets) do
-			if tg.bgT < 1 then tg.obj.BackgroundTransparency = 1 end
+			if tg.strT ~= nil then tg.obj.Transparency = 1 end
+			if tg.bgT ~= nil and tg.bgT < 1 then tg.obj.BackgroundTransparency = 1 end
 			if tg.txtT and tg.txtT < 1 then tg.obj.TextTransparency = 1 end
+			if tg.imgT and tg.imgT < 1 then tg.obj.ImageTransparency = 1 end
 		end
 
 		tw(mf2, 0.55, {Position = origPos}, Enum.EasingStyle.Quint)
 		tw(us, 0.7, {Scale = 1}, Enum.EasingStyle.Back)
 
 		for _, tg in ipairs(targets) do
-			local props
-			if tg.bgT < 1 then props = {BackgroundTransparency = tg.bgT} end
-			if tg.txtT and tg.txtT < 1 then
-				props = props or {}
-				props.TextTransparency = tg.txtT
-			end
+			local props = fadeProps(tg, false)
 			if props then tw(tg.obj, 0.55, props, Enum.EasingStyle.Quint) end
 		end
 	end)
 end
+
+
+
