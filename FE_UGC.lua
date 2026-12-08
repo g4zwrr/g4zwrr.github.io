@@ -3525,7 +3525,21 @@ end
 
 local introTargets = nil
 
+-- "shown" | "hiding" | "hidden" | "showing"
+-- Guards against the hide/show toggle being re-entered mid-animation. Without this,
+-- spamming RightShift / min / close / pill while a fade is still running would
+-- re-snapshot a half-faded UI as the "restore to" baseline (via collectFade) and the
+-- delayed mf.Visible = false would fire after the fact, leaving the panel stuck
+-- semi-transparent forever while still fully interactive (draggable/clickable).
+local uiState = "shown"
+local toggleGen = 0
+
 function hideToPill()
+	if uiState == "hiding" or uiState == "hidden" then return end
+	uiState = "hiding"
+	toggleGen += 1
+	local gen = toggleGen
+
 	introTargets = collectFade(mf)
 	local us = mf:FindFirstChildOfClass("UIScale")
 	if us then tw(us, 0.24, {Scale = 0.9}, Enum.EasingStyle.Quad) end
@@ -3534,7 +3548,9 @@ function hideToPill()
 		if props then tw(tg.obj, 0.2, props) end
 	end
 	task.delay(0.24, function()
+		if gen ~= toggleGen then return end -- superseded by a later toggle; don't stomp current state
 		mf.Visible = false
+		uiState = "hidden"
 		pill.Visible = true
 		pill.Size = UDim2.fromOffset(0, 0)
 		tw(pill, 0.5, {Size = UDim2.fromOffset(s(58), s(58))}, Enum.EasingStyle.Elastic)
@@ -3542,6 +3558,10 @@ function hideToPill()
 end
 
 function showFromPill()
+	if uiState == "shown" or uiState == "showing" then return end
+	uiState = "showing"
+	toggleGen += 1
+
 	pill.Visible = false
 	mf.Visible = true
 	local us = mf:FindFirstChildOfClass("UIScale")
@@ -3553,6 +3573,7 @@ function showFromPill()
 			if props then tw(tg.obj, 0.28, props) end
 		end
 	end
+	uiState = "shown"
 end
 
 closeBtn.MouseButton1Click:Connect(hideToPill)
@@ -3636,7 +3657,7 @@ end)
 track(uis.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then return end
 	if input.KeyCode == Enum.KeyCode.RightShift then
-		if mf.Visible then hideToPill() else showFromPill() end
+		if uiState == "hidden" then showFromPill() else hideToPill() end
 	elseif input.KeyCode == Enum.KeyCode.Escape and confirmOverlay.Visible then
 		hideConfirm()
 	elseif input.KeyCode == Enum.KeyCode.Escape and helpOpen then
