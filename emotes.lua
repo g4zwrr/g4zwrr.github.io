@@ -8,10 +8,11 @@ local function scl(ax, v)
     local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
     if ax == "X" then return v * (vs.X / rW) * m
     elseif ax == "Y" then return v * (vs.Y / rH) * m end
+    return v
 end
 
 local function gSv(n)
-    local gs = type(cloneref) == "function" and cloneref or function(...) return ... end
+    local gs = type(cloneref) == "function" and cloneref or function(x) return x end
     return gs(game:GetService(n))
 end
 
@@ -24,47 +25,58 @@ local function gRId(inp)
         if not nI then return nil end
         if rIdC[nI] then return rIdC[nI] end
         local rI = nil
+
         pcall(function()
             local d = Instance.new("HumanoidDescription")
             d.WalkAnimation = nI; d.RunAnimation = nI; d.JumpAnimation = nI
             d.FallAnimation = nI; d.ClimbAnimation = nI; d.SwimAnimation = nI
             local dm = srv.Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R15)
-            local an = dm:FindFirstChild("Animate")
-            if an then
-                for _, f in ipairs(an:GetChildren()) do
-                    if f:IsA("Folder") and string.lower(f.Name) ~= "idle" then
-                        for _, c in ipairs(f:GetChildren()) do
-                            if c:IsA("Animation") and c.AnimationId ~= "" then
-                                rI = tonumber(c.AnimationId:match("%d+"))
-                                if rI then break end
+            d:Destroy()
+            if dm then
+                local an = dm:FindFirstChild("Animate")
+                if an then
+                    for _, f in ipairs(an:GetChildren()) do
+                        if f:IsA("Folder") and string.lower(f.Name) ~= "idle" then
+                            for _, c in ipairs(f:GetChildren()) do
+                                if c:IsA("Animation") and c.AnimationId ~= "" then
+                                    rI = tonumber(c.AnimationId:match("%d+"))
+                                    if rI then break end
+                                end
                             end
                         end
-                    end
-                    if rI then break end
-                end
-            end
-            dm:Destroy()
-        end)
-        if rI then rIdC[nI] = rI return rI end
-        pcall(function()
-            local ob = game:GetObjects("rbxassetid://" .. tostring(nI))
-            if ob and #ob > 0 then
-                local function sc(cn)
-                    if cn:IsA("Animation") and cn.AnimationId ~= "" then
-                        rI = tonumber(cn.AnimationId:match("%d+"))
-                        if rI then return end
-                    end
-                    for _, c in ipairs(cn:GetChildren()) do
-                        if rI then return end
-                        sc(c)
+                        if rI then break end
                     end
                 end
-                sc(ob[1])
+                dm:Destroy()
             end
         end)
-        if rI then rIdC[nI] = rI end
-        return rI
+
+        if not rI then
+            pcall(function()
+                local ob = game:GetObjects("rbxassetid://" .. tostring(nI))
+                if ob and #ob > 0 then
+                    local function sc(cn)
+                        if cn:IsA("Animation") and cn.AnimationId ~= "" then
+                            rI = tonumber(cn.AnimationId:match("%d+"))
+                            if rI then return end
+                        end
+                        for _, c in ipairs(cn:GetChildren()) do
+                            if rI then return end
+                            sc(c)
+                        end
+                    end
+                    for _, obj in ipairs(ob) do
+                        if not rI then sc(obj) end
+                        pcall(function() obj:Destroy() end)
+                    end
+                end
+            end)
+        end
+
+        rIdC[nI] = rI or nI
+        return rIdC[nI]
     end
+
     if type(inp) == "table" then
         local t = {}
         for k, v in pairs(inp) do t[k] = rSg(v) end
@@ -83,11 +95,16 @@ local lP = Plrs.LocalPlayer
 local chr = lP.Character or lP.CharacterAdded:Wait()
 local hum = chr:WaitForChild("Humanoid")
 local r6 = hum.RigType == Enum.HumanoidRigType.R6
-local lPs = chr.PrimaryPart and chr.PrimaryPart.Position or Vector3.new()
+local lPs = chr:FindFirstChild("HumanoidRootPart") and chr.HumanoidRootPart.Position or Vector3.new()
 
+local cTr = nil
 local tRef, cTRef, sTRef, cFRef, sFRef
 
 lP.CharacterAdded:Connect(function(nc)
+    if cTr then
+        pcall(function() cTr:Stop(0) end)
+        cTr = nil
+    end
     chr = nc
     hum = nc:WaitForChild("Humanoid")
     r6 = hum.RigType == Enum.HumanoidRigType.R6
@@ -99,7 +116,8 @@ lP.CharacterAdded:Connect(function(nc)
         cTRef.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
         sTRef.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
     end
-    lPs = chr.PrimaryPart and chr.PrimaryPart.Position or Vector3.new()
+    local hrp = nc:WaitForChild("HumanoidRootPart", 5)
+    lPs = hrp and hrp.Position or Vector3.new()
 end)
 
 local cfg = {
@@ -134,37 +152,75 @@ end
 
 lEmt()
 
-local cTr = nil
+local function getAnimator(h)
+    if not h or not h.Parent then return nil end
+    return h:FindFirstChildOfClass("Animator") or Instance.new("Animator", h)
+end
 
 local function plEmt(aId)
-    if cTr then cTr:Stop(cfg["Fade Out"]) end
+    if not hum or not hum.Parent then return nil end
+    local animator = getAnimator(hum)
+    if not animator then return nil end
+
+    local resolvedId = gRId(aId) or tonumber(aId)
+    if not resolvedId then return nil end
+
+    if cTr then
+        pcall(function() cTr:Stop(cfg["Fade Out"]) end)
+        cTr = nil
+    end
+
     local an = Instance.new("Animation")
-    an.AnimationId = "rbxassetid://" .. gRId(aId)
-    local tr = hum:LoadAnimation(an)
+    an.AnimationId = "rbxassetid://" .. tostring(resolvedId)
+
+    local ok, tr = pcall(function() return animator:LoadAnimation(an) end)
+    an:Destroy()
+    if not ok or not tr then return nil end
+
     local pr = cfg["High Priority"] and Enum.AnimationPriority.Action4 or Enum.AnimationPriority.Action
-    tr.Priority = pr
     local wt = cfg["Weight"] == 0 and 0.001 or cfg["Weight"]
+
     if cfg["Stop Other Animations On Play"] then
-        for _, pT in pairs(hum.Animator:GetPlayingAnimationTracks()) do
-            if pT.Priority ~= pr then pT:Stop() end
+        for _, pT in ipairs(animator:GetPlayingAnimationTracks()) do
+            if pT.Priority ~= pr then
+                pcall(function() pT:Stop() end)
+            end
         end
     end
+
+    tr.Priority = pr
+    tr.Looped = cfg["Looped"]
     tr:Play(cfg["Fade In"], wt, cfg["Speed"])
     cTr = tr
-    cTr.TimePosition = math.clamp(cfg["Time Position"], 0, 1) * (cTr.Length or 1)
-    cTr.Priority = pr
-    cTr.Looped = cfg["Looped"]
+
+    task.defer(function()
+        if cTr == tr and tr.IsPlaying and tr.Length > 0 then
+            tr.TimePosition = math.clamp(cfg["Time Position"], 0, 1) * tr.Length
+        end
+    end)
+
     return tr
 end
 
 RS.RenderStepped:Connect(function()
-    if cfg["Looped"] and cTr and cTr.IsPlaying then cTr.Looped = cfg["Looped"] end
-    if chr:FindFirstChild("HumanoidRootPart") then
-        local hrp = chr.HumanoidRootPart
+    if not chr or not chr.Parent or not hum or not hum.Parent then return end
+    if cTr then
+        if not cTr.IsPlaying then
+            cTr = nil
+        else
+            cTr.Looped = cfg["Looped"]
+        end
+    end
+
+    local hrp = chr:FindFirstChild("HumanoidRootPart")
+    if hrp then
         if cfg["Stop Emote When Moving"] and cTr and cTr.IsPlaying then
             local mv = (hrp.Position - lPs).Magnitude > 0.1
-            local jp = hum and hum:GetState() == Enum.HumanoidStateType.Jumping
-            if mv or jp then cTr:Stop(cfg["Fade Out"]); cTr = nil end
+            local jp = hum:GetState() == Enum.HumanoidStateType.Jumping
+            if mv or jp then
+                pcall(function() cTr:Stop(cfg["Fade Out"]) end)
+                cTr = nil
+            end
         end
         lPs = hrp.Position
     end
@@ -173,6 +229,7 @@ end)
 local cG = srv.CoreGui
 local mG = Instance.new("ScreenGui")
 mG.Name = "GazeEmoteGUI"
+mG.ResetOnSpawn = false
 mG.Parent = cG
 mG.Enabled = false
 mG.DisplayOrder = 999
@@ -228,6 +285,7 @@ rB.TextSize = 18
 rB.ZIndex = 10
 rB.Parent = mF
 
+local activeDrag = nil
 local iRz = false
 local dSP, sFS
 
@@ -238,15 +296,20 @@ rB.InputBegan:Connect(function(ip)
 end)
 
 UIS.InputChanged:Connect(function(ip)
-    if iRz and (ip.UserInputType == Enum.UserInputType.MouseMovement or ip.UserInputType == Enum.UserInputType.Touch) then
-        local dt = ip.Position - dSP
-        mF.Size = UDim2.new(0, math.max(150, sFS.X + dt.X), 0, math.max(100, sFS.Y + dt.Y))
+    if ip.UserInputType == Enum.UserInputType.MouseMovement or ip.UserInputType == Enum.UserInputType.Touch then
+        if iRz then
+            local dt = ip.Position - dSP
+            mF.Size = UDim2.new(0, math.max(150, sFS.X + dt.X), 0, math.max(100, sFS.Y + dt.Y))
+        elseif activeDrag then
+            activeDrag(ip)
+        end
     end
 end)
 
 UIS.InputEnded:Connect(function(ip)
     if ip.UserInputType == Enum.UserInputType.MouseButton1 or ip.UserInputType == Enum.UserInputType.Touch then
         iRz = false
+        activeDrag = nil
     end
 end)
 
@@ -488,10 +551,6 @@ stSF.ScrollBarThickness = 4
 stSF.ScrollBarImageColor3 = Color3.fromRGB(150, 150, 150)
 stSF.Parent = stFm
 
-stSF:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
-    stSF.CanvasPosition = Vector2.new(0, stSF.CanvasPosition.Y)
-end)
-
 local stLL = Instance.new("UIListLayout", stSF)
 stLL.Padding = UDim.new(0, 8)
 stLL.FillDirection = Enum.FillDirection.Vertical
@@ -501,9 +560,7 @@ stLL:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
     stSF.CanvasSize = UDim2.new(0, 0, 0, stLL.AbsoluteContentSize.Y + 10)
 end)
 
---=============================================
 -- POPUPS SYSTEM
---=============================================
 local pOvl = Instance.new("Frame", mF)
 pOvl.Size = UDim2.new(1, 0, 1, 0)
 pOvl.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
@@ -532,7 +589,6 @@ local function clPops()
     end
 end
 
--- 1. ADD ID POPUP
 local aPFm = mkPopFm(170)
 
 local aPT = Instance.new("TextLabel", aPFm)
@@ -595,7 +651,6 @@ aPAdd.TextScaled = true
 aPAdd.ZIndex = 52
 mkCr(aPAdd, 4)
 
--- 2. FILTER POPUP
 local fPFm = mkPopFm(210)
 
 local fPT = Instance.new("TextLabel", fPFm)
@@ -806,39 +861,45 @@ local function mkSl(sN, mnV, mxV, dV)
     sK.Parent = bB
     mkCr(sK, 10)
     mkSt(sK, Color3.fromRGB(0, 0, 0), 1)
+
     local function uV(al)
         al = math.clamp(al, 0, 1)
         TS:Create(bF, TweenInfo.new(0.15), {Size = UDim2.new(al, 0, 1, 0)}):Play()
         TS:Create(sK, TweenInfo.new(0.15), {Position = UDim2.new(al, 0, 0.5, 0)}):Play()
     end
+
     local function sV(v)
         cfg[sN] = math.clamp(v, mnV, mxV)
         lb.Text = string.format("%s: %.2f", sN, cfg[sN])
         ib.Text = tostring(cfg[sN])
         uV((cfg[sN] - mnV) / (mxV - mnV))
         if cTr and cTr.IsPlaying then
-            if sN == "Speed" then cTr:AdjustSpeed(cfg["Speed"])
-            elseif sN == "Weight" then local w = cfg["Weight"]; cTr:AdjustWeight(w == 0 and 0.001 or w)
-            elseif sN == "Time Position" and cTr.Length > 0 then cTr.TimePosition = math.clamp(v, 0, 1) * cTr.Length end
+            pcall(function()
+                if sN == "Speed" then cTr:AdjustSpeed(cfg["Speed"])
+                elseif sN == "Weight" then local w = cfg["Weight"]; cTr:AdjustWeight(w == 0 and 0.001 or w)
+                elseif sN == "Time Position" and cTr.Length > 0 then cTr.TimePosition = math.clamp(v, 0, 1) * cTr.Length end
+            end)
         end
     end
-    local iD = false
+
     local function uD(ip)
+        if bB.AbsoluteSize.X <= 0 then return end
         local al = math.clamp((ip.Position.X - bB.AbsolutePosition.X) / bB.AbsoluteSize.X, 0, 1)
         local nV = math.floor((mnV + (mxV - mnV) * al) * 100) / 100
         sV(nV)
     end
+
     bB.InputBegan:Connect(function(ip)
-        if ip.UserInputType == Enum.UserInputType.MouseButton1 or ip.UserInputType == Enum.UserInputType.Touch then iD = true; uD(ip) end
+        if ip.UserInputType == Enum.UserInputType.MouseButton1 or ip.UserInputType == Enum.UserInputType.Touch then
+            activeDrag = uD
+            uD(ip)
+        end
     end)
     sK.InputBegan:Connect(function(ip)
-        if ip.UserInputType == Enum.UserInputType.MouseButton1 or ip.UserInputType == Enum.UserInputType.Touch then iD = true; uD(ip) end
-    end)
-    UIS.InputChanged:Connect(function(ip)
-        if iD and (ip.UserInputType == Enum.UserInputType.MouseMovement or ip.UserInputType == Enum.UserInputType.Touch) then uD(ip) end
-    end)
-    UIS.InputEnded:Connect(function(ip)
-        if ip.UserInputType == Enum.UserInputType.MouseButton1 or ip.UserInputType == Enum.UserInputType.Touch then iD = false end
+        if ip.UserInputType == Enum.UserInputType.MouseButton1 or ip.UserInputType == Enum.UserInputType.Touch then
+            activeDrag = uD
+            uD(ip)
+        end
     end)
     ib.FocusLost:Connect(function(eP)
         if eP then
@@ -990,14 +1051,14 @@ local function mkCCd(it)
     mkCr(cd, 10)
     mkSt(cd, Color3.fromRGB(60, 60, 60), 1.5)
     
-    local aI = it.AssetId or it.Id
+    local aI = tonumber(it.AssetId or it.Id) or 0
     local tn = Instance.new("ImageLabel")
     tn.Size = UDim2.new(1, -scl("X", 10), 0, scl("Y", 90))
     tn.Position = UDim2.new(0, scl("X", 5), 0, scl("Y", 5))
     tn.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
     tn.BackgroundTransparency = 0.5
     tn.ScaleType = Enum.ScaleType.Fit
-    tn.Image = "rbxthumb://type=Asset&id=" .. tonumber(aI) .. "&w=150&h=150"
+    tn.Image = "rbxthumb://type=Asset&id=" .. aI .. "&w=150&h=150"
     tn.Parent = cd
     mkCr(tn, 6)
     
@@ -1014,7 +1075,7 @@ local function mkCCd(it)
     
     mkPr(cd, it.Price)
     
-    local sU = "https://www.roblox.com/catalog/" .. tonumber(it.Id)
+    local sU = "https://www.roblox.com/catalog/" .. (tonumber(it.Id) or aI)
     local lB = Instance.new("TextButton")
     lB.Parent = cd
     lB.Size = UDim2.new(0, scl("X", 26), 0, scl("Y", 26))
@@ -1029,7 +1090,7 @@ local function mkCCd(it)
     mkCr(lB, 6)
     mkSt(lB, Color3.fromRGB(80, 80, 80), 1)
     lB.MouseButton1Click:Connect(function()
-        if setclipboard then setclipboard(sU) end
+        if setclipboard then pcall(setclipboard, sU) end
         lB.Text = "✅"
         lB.BackgroundColor3 = Color3.fromRGB(40, 180, 80)
         task.wait(0.7)
@@ -1048,7 +1109,7 @@ local function mkCCd(it)
     pB.TextColor3 = Color3.fromRGB(10, 10, 10)
     pB.Parent = cd
     mkCr(pB, 6)
-    pB.MouseButton1Click:Connect(function() plEmt(aI) end)
+    pB.MouseButton1Click:Connect(function() task.spawn(plEmt, aI) end)
     
     local sB = Instance.new("TextButton")
     sB.Size = UDim2.new(0.45, -scl("X", 5), 0, scl("Y", 26))
@@ -1204,10 +1265,12 @@ end
 local function gPO(tP)
     local iP = fCP(cSQ)
     if not iP then return nil end
-    for i = 2, tP do
+    local steps = math.min(tP, 15)
+    for _ = 2, steps do
         if iP.IsFinished then break end
         local s = pcall(function() iP:AdvanceToNextPageAsync() end)
         if not s then break end
+        task.wait(0.05)
     end
     return iP
 end
@@ -1216,8 +1279,10 @@ local function pSr(q)
     cSQ = q or ""
     cPN = 1
     cPgB.Text = "Loading..."
-    cPC = fCP(cSQ)
-    if cPC then rCP(cPC) end
+    task.spawn(function()
+        cPC = fCP(cSQ)
+        if cPC then rCP(cPC) else cPgB.Text = "1 / Enter page" end
+    end)
 end
 
 rfB.MouseButton1Click:Connect(function() pSr(sBx.Text) end)
@@ -1231,36 +1296,24 @@ end)
 
 local function gNP()
     if not cPC or cPC.IsFinished then return end
-    local s = pcall(function() cPC:AdvanceToNextPageAsync() end)
-    if s then
-        cPN = cPN + 1
-        rCP(cPC)
-    else
-        local tP = cPN + 1
-        local nC = gPO(tP)
-        if nC then
-            cPC = nC
-            cPN = math.min(tP, cPN + 1)
+    task.spawn(function()
+        local s = pcall(function() cPC:AdvanceToNextPageAsync() end)
+        if s then
+            cPN = cPN + 1
             rCP(cPC)
         end
-    end
+    end)
 end
 
 local function gPP()
     if not cPC or cPN <= 1 then return end
-    local s = pcall(function() cPC:AdvanceToPreviousPageAsync() end)
-    if s then
-        cPN = math.max(1, cPN - 1)
-        rCP(cPC)
-    else
-        local tP = math.max(1, cPN - 1)
-        local nC = gPO(tP)
-        if nC then
-            cPC = nC
-            cPN = tP
+    task.spawn(function()
+        local s = pcall(function() cPC:AdvanceToPreviousPageAsync() end)
+        if s then
+            cPN = math.max(1, cPN - 1)
             rCP(cPC)
         end
-    end
+    end)
 end
 
 cNxtB.MouseButton1Click:Connect(gNP)
@@ -1291,17 +1344,19 @@ cPgB.FocusLost:Connect(function(eP)
         return
     end
     cPgB.Text = "Loading..."
-    local s, r = pcall(function() return gPO(tN) end)
-    if not s or not r then
-        pEL.Text = "Fetch failed"
-        pEL.Visible = true
-        task.delay(2, function() if pEL then pEL.Visible = false end end)
-        cPgB.Text = tostring(cPN) .. " / Enter page"
-        return
-    end
-    cPC = r
-    cPN = math.max(1, tN)
-    rCP(cPC)
+    task.spawn(function()
+        local s, r = pcall(function() return gPO(tN) end)
+        if not s or not r then
+            pEL.Text = "Fetch failed"
+            pEL.Visible = true
+            task.delay(2, function() if pEL then pEL.Visible = false end end)
+            cPgB.Text = tostring(cPN) .. " / Enter page"
+            return
+        end
+        cPC = r
+        cPN = math.max(1, tN)
+        rCP(cPC)
+    end)
 end)
 
 local function mkSCd(it)
@@ -1318,7 +1373,7 @@ local function mkSCd(it)
     tn.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
     tn.BackgroundTransparency = 0.5
     tn.ScaleType = Enum.ScaleType.Fit
-    tn.Image = "rbxthumb://type=Asset&id=" .. tonumber(it.AssetId or it.Id) .. "&w=150&h=150"
+    tn.Image = "rbxthumb://type=Asset&id=" .. (tonumber(it.AssetId or it.Id) or 0) .. "&w=150&h=150"
     tn.Parent = cd
     mkCr(tn, 6)
     
@@ -1346,7 +1401,7 @@ local function mkSCd(it)
     pB.TextColor3 = Color3.fromRGB(10, 10, 10)
     pB.Parent = cd
     mkCr(pB, 6)
-    pB.MouseButton1Click:Connect(function() plEmt(it.Id) end)
+    pB.MouseButton1Click:Connect(function() task.spawn(plEmt, it.Id) end)
     
     local rB = Instance.new("TextButton")
     rB.Size = UDim2.new(0.45, -scl("X", 5), 0, scl("Y", 26))
@@ -1374,7 +1429,7 @@ local function mkSCd(it)
     mkCr(cB, 6)
     mkSt(cB, Color3.fromRGB(80, 80, 80), 1)
     cB.MouseButton1Click:Connect(function()
-        if setclipboard then setclipboard(it.AnimationId:gsub("rbxassetid://", "")) end
+        if setclipboard then pcall(setclipboard, it.AnimationId:gsub("rbxassetid://", "")) end
         cB.Text = "✅"
         cB.BackgroundColor3 = Color3.fromRGB(40, 180, 80)
         task.wait(0.7)
@@ -1564,17 +1619,22 @@ rSvd()
 
 task.spawn(function()
     local function sCl(c)
-        local h = c:WaitForChild("HumanoidRootPart")
+        local h = c:WaitForChild("HumanoidRootPart", 10)
+        if not h then return end
         local bP = {}
         h.CanCollide = true
         local function aP(p)
             if p:IsA("BasePart") and p ~= h then table.insert(bP, p) end
         end
-        for _, p in pairs(c:GetDescendants()) do aP(p) end
+        for _, p in ipairs(c:GetDescendants()) do aP(p) end
         local dC = c.DescendantAdded:Connect(aP)
         local hC
         hC = RS.Heartbeat:Connect(function()
-            if not c or not c.Parent then hC:Disconnect(); dC:Disconnect(); return end
+            if not c or not c.Parent then
+                if hC then hC:Disconnect() end
+                if dC then dC:Disconnect() end
+                return
+            end
             for i = 1, #bP do
                 local p = bP[i]
                 if p and p.Parent then p.CanCollide = false end
