@@ -1,3 +1,6 @@
+--made by @g4zwr dont remove
+
+
 local Players = game:GetService("Players")
 local ContentProvider = game:GetService("ContentProvider")
 
@@ -170,7 +173,8 @@ local animcfg = {
 }
 
 local look = {
-    freq = 3.8,
+    -- Angular frequency in rad/s (Nameless-style spring convention).
+    freq = tau*3.8,
     damp = .74,
     max = 75,
     extra = 4,
@@ -184,10 +188,60 @@ local look = {
     invmax = 45,
     flipbehind = true,
     flip = false,
-    lockfreq = 5,
+    lockfreq = tau*5,
     lockdamp = .85,
     backlimit = 165
 }
+
+-- Zynix R15 H samples, ordered by pitch. Only qx and qw are nonzero.
+-- Use the neck rotation alone: several source clips also key the arms.
+local function pitchPose(x,w)
+    local angle = 2*math.atan2(x,w)
+    return {angle = angle, rotation = ang(angle,0,0)}
+end
+
+local pitchMap = {
+    -- qx, qw (x1000)        AnimationId @ seconds
+    pitchPose(-439, 898), -- 121079425148558 @ 0.562
+    pitchPose(-337, 942), -- 121079425148558 @ 0.422
+    pitchPose(-304, 953), -- 103732851598603 @ 0.583
+    pitchPose(-268, 963), -- 1296930651 @ 0.650
+    pitchPose(-259, 966), -- 1296930651 @ 1.417
+    pitchPose(-202, 979), -- 83844140670302 @ 1.917
+    pitchPose(-197, 980), -- 1296930651 @ 2.250
+    pitchPose(-178, 984), -- 86851161492236 @ 4.237
+    pitchPose(-164, 986), -- 121463031917387 @ 3.972
+    pitchPose(-162, 987), -- 1296930651 @ 2.583
+    pitchPose(-131, 991), -- 121463031917387 @ 7.150
+    pitchPose(-102, 995), -- 1296930651 @ 3.000
+    pitchPose( -87, 996), -- 121463031917387 @ 4.767
+    pitchPose( -44, 999), -- 121463031917387 @ 2.383
+    pitchPose( -13,1000), -- 1296930651 @ 3.417
+    pitchPose(   0,1000), -- 119761389038719 @ 0.000
+    pitchPose(  28,1000), -- 1296930651 @ 3.583
+    pitchPose(  45, 999), -- 103309577718854 @ 2.569
+    pitchPose(  89, 996), -- 1296930651 @ 3.833
+    pitchPose(  90, 996), -- 121394473554828 @ 2.062
+    pitchPose( 124, 992), -- 97105502462347 @ 1.000
+    pitchPose( 126, 992), -- 1296930651 @ 4.000
+    pitchPose( 174, 985), -- 100772297083613 @ 0.250
+    pitchPose( 202, 979), -- 97105502462347 @ 1.750
+    pitchPose( 233, 972), -- 1296930651 @ 4.833
+    pitchPose( 240, 971), -- 1296930651 @ 4.980
+    pitchPose( 257, 966), -- 86851161492236 @ 1.230
+    pitchPose( 537, 843), -- 83040108544323 @ 0.417
+}
+local pitchMin,pitchMax = pitchMap[1].angle,pitchMap[#pitchMap].angle
+
+local function samplePitch(angle)
+    local lo,hi = 1,#pitchMap
+    while hi-lo > 1 do
+        local mid = math.floor((lo+hi)/2)
+        if angle < pitchMap[mid].angle then hi = mid else lo = mid end
+    end
+    local a,b = pitchMap[lo],pitchMap[hi]
+    return a.rotation:Lerp(b.rotation,(angle-a.angle)/(b.angle-a.angle))
+end
 
 local turn = {
     speed = 9,
@@ -201,26 +255,21 @@ local turn = {
 }
 
 local lean = {
-    freq = 2.9,
-    damp = .82,
-    sidefreq = 2.8,
-    sidedamp = .8,
-    front = 12,
-    back = 8,
-    maxpitch = 16,
-    sideways = true,
-    strafe = 25,
-    cam = 6,
-    speed = 9,
-    sidepush = 4,
-    maxroll = 18,
-    maxtilt = 20,
-    momentum = 9,
-    friction = 12,
-    accel = 5,
-    brake = 3,
-    smooth = 12,
-    air = .45
+    -- Nameless Admin spring tuning: angular frequency in rad/s.
+    freq = 9,
+    damp = .85,
+    sidefreq = 10,
+    sidedamp = .9,
+    pitch = .16,
+    roll = .22,
+    camera = .12,
+    vertical = .008,
+    cameraRange = .32,
+    cameraTilt = .18,
+    cameraFreq = 8,
+    cameraDamp = .9,
+    maxpitch = 20.05,
+    maxroll = 21.77
 }
 
 local bank = {
@@ -229,7 +278,8 @@ local bank = {
     max = 12,
     smooth = 9,
     idle = .65,
-    speed = 10,
+    freq = 12,
+    damp = .85,
     flip = false
 }
 
@@ -250,11 +300,9 @@ local bounce = {
 
 local landing = {
     on = true,
-    amt = .14,
-    max = 5,
-    freq = 3.5,
-    damp = .68,
-    min = 8
+    impulse = 3.2,
+    freq = 11,
+    damp = .8
 }
 
 local foot = {
@@ -370,41 +418,66 @@ function reset(s)
     s.v = 0
 end
 
+-- Nameless Admin style spring: explicit position/velocity state stepped with
+-- semi-implicit Euler in fixed-size substeps and reset if it diverges.
+-- freq is the angular frequency in rad/s.
+local springStep = 1/240
+
 function step(s,goal,freq,damp,dt)
-    local w = tau*freq
-    local x = s.x-goal
-    local v = s.v
-
-    damp = clamp(damp,.01,1)
-
-    if damp >= .9999 then
-        local e = math.exp(-w*dt)
-        local k = v+w*x
-
-        s.x = goal+(x+k*dt)*e
-        s.v = (v-w*k*dt)*e
-    else
-        local d = damp*w
-        local e = math.exp(-d*dt)
-        local p = w*math.sqrt(1-damp*damp)
-        local c = math.cos(p*dt)
-        local sn = math.sin(p*dt)
-        local k = (v+d*x)/p
-        local a = x*c+k*sn
-
-        s.x = goal+a*e
-        s.v = (-d*a-x*p*sn+k*p*c)*e
+    if not goal or goal ~= goal or abs(goal) == math.huge then
+        goal = 0
     end
 
-    return s.x
+    if not freq or freq ~= freq or freq <= 0 or freq == math.huge then
+        freq = 1
+    end
+
+    damp = clamp(damp or 1,0,2)
+
+    if not dt or dt ~= dt or dt <= 0 then return s.x end
+    dt = clamp(dt,0,1/15)
+
+    local x,v = s.x,s.v
+
+    if not x or x ~= x or abs(x) == math.huge then
+        x = goal
+        v = 0
+    end
+
+    if not v or v ~= v or abs(v) == math.huge then
+        v = 0
+    end
+
+    local n = max(1,math.ceil(dt/springStep))
+    local h = dt/n
+    local k = freq*freq
+    local c = 2*freq*damp
+
+    for _ = 1,n do
+        local accel = (goal-x)*k-v*c
+
+        v += accel*h
+        x += v*h
+
+        if x ~= x or abs(x) > 10 then
+            x = goal
+            v = 0
+            break
+        end
+    end
+
+    s.x = x
+    s.v = v
+
+    return x
 end
 
-function limit(s,n)
-    if s.x < -n then
-        s.x = -n
+function limit(s,low,high)
+    if s.x < low then
+        s.x = low
         s.v = max(s.v,0)
-    elseif s.x > n then
-        s.x = n
+    elseif s.x > high then
+        s.x = high
         s.v = min(s.v,0)
     end
 end
@@ -416,9 +489,12 @@ function settle(s)
 end
 
 local head = spring()
+local headPitch = spring()
 local pitch = spring()
 local roll = spring()
 local hit = spring()
+local bankSpring = spring()
+local camSpring = spring()
 
 local mov = {
     yaw = 0,
@@ -500,6 +576,43 @@ function skip()
 
     return hum.Health <= 0 or hum.Sit or hum.PlatformStand
         or root.Anchored or ignore[hum:GetState()] == true
+end
+
+local pitchedNeck,basePose,writtenPose
+
+-- Remove only our last offset before the Animator runs. It may skip a frame,
+-- or another controller may already have replaced the pose.
+local function restorePitch()
+    if not pitchedNeck then return end
+    if pitchedNeck.Transform == writtenPose then
+        pitchedNeck.Transform = basePose
+    end
+    pitchedNeck,basePose,writtenPose = nil,nil,nil
+end
+
+local function resetHeadPitch()
+    restorePitch()
+    reset(headPitch)
+end
+
+local function applyHeadPitch()
+    restorePitch()
+    if not alive or headPitch.x == 0 or not char or char ~= plr.Character
+        or not char.Parent or not hum.Parent or not root.Parent or not workspace.CurrentCamera
+        or mov.paused or skip() then return end
+
+    local skull = char:FindFirstChild("Head")
+    local torso = char:FindFirstChild("UpperTorso")
+    if not skull or not torso then return end
+
+    local neck = skull:FindFirstChild("Neck") or torso:FindFirstChild("Neck")
+    if not neck or not (neck:IsA("AnimationConstraint") or neck:IsA("Motor6D"))
+        or not neck.Enabled or neck.Part0 ~= torso or neck.Part1 ~= skull then return end
+
+    -- Local X after the animated yaw keeps diagonal looks and head float intact.
+    basePose = neck.Transform
+    neck.Transform = basePose*samplePitch(headPitch.x)
+    pitchedNeck,writtenPose = neck,neck.Transform
 end
 
 for _,name in ipairs({"LockGui","LockCrosshair"}) do
@@ -942,10 +1055,13 @@ end
 function resetmov()
     resetfeet()
     stopkick()
+    resetHeadPitch()
 
     reset(pitch)
     reset(roll)
     reset(hit)
+    reset(bankSpring)
+    reset(camSpring)
 
     mov.drift = zero
     mov.av = 0
@@ -1236,13 +1352,22 @@ function gettime(a,len)
     return ((scaled+rad(animcfg.offset))%tau)/tau*len
 end
 
-function sync(goal,fp,dt)
+function sync(goal,fp,dt,cam)
     local freq = fp and look.lockfreq or look.freq
     local damp = fp and look.lockdamp or look.damp
     local lim = rad(fp and look.max or look.max+look.extra)
 
     step(head,goal,freq,damp,dt)
-    limit(head,lim)
+    limit(head,-lim,lim)
+
+    if cam and hum.RigType == Enum.HumanoidRigType.R15 then
+        local elevation = math.asin(clamp(cam.CFrame.LookVector.Y,-1,1))
+        step(headPitch,clamp(elevation,pitchMin,pitchMax),freq,damp,dt)
+        limit(headPitch,pitchMin,pitchMax)
+        if abs(elevation) < eps then settle(headPitch) end
+    else
+        resetHeadPitch()
+    end
 
     if not track then return end
 
@@ -1315,13 +1440,7 @@ function land(ground,dt)
 
     if landing.on then
         if ground and not mov.ground then
-            local force = max(-mov.vy,0)
-
-            if force > landing.min then
-                local amt = clamp((force-landing.min)*landing.amt,0,landing.max)
-
-                hit.v -= rad(amt)*tau*landing.freq
-            end
+            hit.v -= landing.impulse
         end
     else
         reset(hit)
@@ -1361,30 +1480,20 @@ function doturn(dir,cam,moving,fp,dt)
     mov.yaw = lerpang(mov.yaw,goal,ease(spd,dt))
 
     local av = wrap(mov.yaw-mov.lastyaw)/max(dt,.001)
-
-    mov.av = lerp(mov.av,cap(av,12),ease(bank.smooth,dt))
-    mov.lastyaw = mov.yaw
-
     local b = 0
 
     if bank.on then
-        b = cap(rad(mov.av*bank.amt),rad(bank.max))
+        b = cap(rad(cap(av,12)*bank.amt),rad(bank.max))
 
         if not moving then b *= bank.idle end
         if bank.flip then b = -b end
     end
 
-    mov.bank = lerp(mov.bank,b,ease(bank.speed,dt))
-end
+    step(bankSpring,b,bank.freq,bank.damp,dt)
+    mov.bank = bankSpring.x
 
-function camlean(dir,cam)
-    if not cam then return 0 end
-
-    local y = yaw(cam.CFrame.LookVector)
-
-    if not y then return 0 end
-
-    return cap(ang(0,y,0):VectorToObjectSpace(dir).X,1)
+    mov.av = lerp(mov.av,cap(av,12),ease(bank.smooth,dt))
+    mov.lastyaw = mov.yaw
 end
 
 function dolean(dir,cam,moving,ground,dt)
@@ -1397,68 +1506,66 @@ function dolean(dir,cam,moving,ground,dt)
 
     walk.on = moving
 
-    mov.drift = mov.drift:Lerp(dir,ease(moving and lean.momentum or lean.friction,dt))
+    local velocity = root.AssemblyLinearVelocity
+    local horiz = flat(velocity)
+    local speed = horiz.Magnitude
+    local speedLimit = abs(hum.WalkSpeed)
 
-    if not moving and mov.drift.Magnitude < .0001 then
-        mov.drift = zero
+    if speedLimit <= .1 then speedLimit = 16 end
+
+    local speedFactor = clamp(speed/speedLimit,0,1.5)
+    local movement = dir
+    local mag = movement.Magnitude
+
+    if mag > .001 then
+        movement = movement/mag
+    elseif speed > .05 then
+        movement = horiz/speed
+    else
+        movement = zero
     end
 
-    local v = ang(0,mov.yaw,0):VectorToObjectSpace(mov.drift)
-    local side = cap(v.X,1)
-    local fwd = cap(-v.Z,1)
-    local a = ease(lean.speed,dt)
-    local sm = ease(lean.smooth,dt)
+    local rootLook = flat(root.CFrame.LookVector)
 
-    mov.bias = lerp(mov.bias,camlean(dir,cam),a)
+    if rootLook.Magnitude > .001 then
+        rootLook = rootLook.Unit
+    else
+        rootLook = Vector3.new(0,0,-1)
+    end
+
+    local cameraForward = rootLook
+    local cameraRight = Vector3.new(1,0,0)
+    local cameraPitch = 0
+
+    if cam then
+        local look = cam.CFrame.LookVector
+        local lf = flat(look)
+        local rf = flat(cam.CFrame.RightVector)
+
+        if lf.Magnitude > .001 then cameraForward = lf.Unit end
+        if rf.Magnitude > .001 then cameraRight = rf.Unit end
+
+        cameraPitch = clamp(look.Y,-1,1)*lean.cameraRange
+    end
+
+    local forwardInput = movement.X*cameraForward.X+movement.Z*cameraForward.Z
+    local sideInput = movement.X*cameraRight.X+movement.Z*cameraRight.Z
+    local maxp = rad(lean.maxpitch)
+    local maxr = rad(lean.maxroll)
+    local p = clamp(-forwardInput*lean.pitch*speedFactor-velocity.Y*lean.vertical+cameraPitch*lean.camera,-maxp,maxp)
+    local r = clamp(-sideInput*lean.roll*speedFactor,-maxr,maxr)
 
     if moving then
-        walk.fwd = fwd
-        walk.side = cap(side+mov.bias*.65,1)
+        local localv = ang(0,mov.yaw,0):VectorToObjectSpace(movement)
+
+        walk.fwd = cap(-localv.Z,1)
+        walk.side = cap(localv.X,1)
         walk.bank = mov.bank
     end
 
-    local p = rad(-fwd*(fwd >= 0 and lean.front or lean.back))
-    local strafe = 0
-
-    if lean.sideways then
-        strafe = rad(-side*lean.strafe-mov.bias*lean.cam)
-    end
-
-    mov.strafe = lerp(mov.strafe,strafe,a)
-
-    local t = max(dt,.001)
-    local acc = cap((fwd-mov.fwd)/t/8,1)
-    local sideacc = cap((side-mov.side)/t/8,1)
-
-    mov.fwd = fwd
-    mov.side = side
-
-    local push = -rad(acc > 0 and lean.accel or lean.brake)*acc
-    local sidepush = lean.sideways and -rad(lean.sidepush)*sideacc or 0
-
-    mov.push = lerp(mov.push,push,sm)
-    mov.sidepush = lerp(mov.sidepush,sidepush,sm)
-
-    p += mov.push
-
-    local r = mov.strafe+mov.bank+mov.sidepush
-
-    if not ground then
-        p *= lean.air
-        r *= lean.air
-    end
-
-    local maxp = rad(lean.maxpitch)
-    local maxr = rad(lean.maxroll)
-
-    p = cap(p,maxp)
-    r = cap(r,maxr)
-
     step(pitch,p,lean.freq,lean.damp,dt)
     step(roll,r,lean.sidefreq,lean.sidedamp,dt)
-
-    limit(pitch,maxp)
-    limit(roll,maxr)
+    step(camSpring,cameraPitch,lean.cameraFreq,lean.cameraDamp,dt)
 
     local impact = land(ground,dt)
     local x,z = wobble(moving,ground,dt)
@@ -1468,16 +1575,8 @@ function dolean(dir,cam,moving,ground,dt)
         if abs(r) < eps then settle(roll) end
     end
 
-    mov.pitch = cap(pitch.x+impact+x,maxp)
-    mov.roll = cap(roll.x+z,maxr)
-
-    local mag = math.sqrt(mov.pitch^2+mov.roll^2)
-    local lim = rad(lean.maxtilt)
-
-    if mag > lim then
-        mov.pitch *= lim/mag
-        mov.roll *= lim/mag
-    end
+    mov.pitch = pitch.x+camSpring.x*lean.cameraTilt+impact+x
+    mov.roll = roll.x+bankSpring.x+z
 
     rotate(mov.pitch,mov.roll)
 end
@@ -1510,6 +1609,8 @@ function dbg(ground,dt)
     ))
 end
 
+trackconn(rs.PreAnimation:Connect(restorePitch))
+trackconn(rs.PreSimulation:Connect(applyHeadPitch))
 trackconn(plr.CharacterAdded:Connect(setup))
 
 trackconn(plr.CharacterRemoving:Connect(function(c)
@@ -1567,12 +1668,16 @@ rs:BindToRenderStep("MOVEMENT",Enum.RenderPriority.Camera.Value+1,function(dt)
     if not char.Parent or not root.Parent or hum.Health <= 0 then
         if gyro then gyro.Enabled = false end
 
+        resetHeadPitch()
         resetfeet()
         releasemouse()
         return
     end
 
-    if not gyro or not gyro.Parent then return end
+    if not gyro or not gyro.Parent then
+        resetHeadPitch()
+        return
+    end
 
     dt = clamp(dt,.0001,1/15)
 
@@ -1618,7 +1723,7 @@ rs:BindToRenderStep("MOVEMENT",Enum.RenderPriority.Camera.Value+1,function(dt)
     local view = cam and getangle(cam.CFrame.LookVector) or nil
     local goal = getlook(move,view,moving,fp,dt)
 
-    sync(goal,fp,dt)
+    sync(goal,fp,dt,cam)
     dolean(dir,cam,moving,ground,dt)
     dbg(ground,dt)
 end)
